@@ -3,11 +3,153 @@
     import InformantCore
     import SwiftUI
 
+    /// Pending prompts, in arrival order, and the one being shown.
+    final class PromptQueue: ObservableObject {
+        @Published private(set) var prompts: [PromptRequest] = []
+        @Published var currentID: UUID?
+        @Published var expanded = false
+        /// True when the user picked the current prompt from the list, so its
+        /// buttons can be used straight away.
+        private(set) var pickedByUser = false
+
+        var current: PromptRequest? { prompts.first { $0.id == currentID } }
+        var isEmpty: Bool { prompts.isEmpty }
+
+        /// Waiting prompts grouped by app, in order of each app's first prompt.
+        var groups: [(app: AppInfo, prompts: [PromptRequest])] {
+            var order = [String]()
+            var byApp = [String: [PromptRequest]]()
+            for p in prompts {
+                if byApp[p.app.identity] == nil { order.append(p.app.identity) }
+                byApp[p.app.identity, default: []].append(p)
+            }
+            return order.map { (byApp[$0]![0].app, byApp[$0]!) }
+        }
+
+        func add(_ p: PromptRequest) {
+            if let i = prompts.firstIndex(where: { $0.id == p.id }) {
+                prompts[i] = p
+                return
+            }
+            prompts.append(p)
+            if currentID == nil { show(p.id, byUser: false) }
+        }
+
+        func remove(_ id: UUID) {
+            guard let i = prompts.firstIndex(where: { $0.id == id }) else { return }
+            let app = prompts[i].app.identity
+            prompts.remove(at: i)
+            guard currentID == id else { return }
+            // Next, prefer another prompt from the same app.
+            let next = prompts.first { $0.app.identity == app } ?? prompts.first
+            currentID = nil
+            if let n = next { show(n.id, byUser: false) }
+            if prompts.count < 2 { expanded = false }
+        }
+
+        func show(_ id: UUID, byUser: Bool) {
+            pickedByUser = byUser
+            currentID = id
+        }
+    }
+
+    /// The prompt window: one prompt, and on request a compact list of all
+    /// waiting prompts grouped by app.
+    struct PromptCenterView: View {
+        @ObservedObject var queue: PromptQueue
+        let countryName: (String) -> String
+        var armDelay: TimeInterval = 1
+        let decide: (PromptRequest, PromptDecision?) -> Void
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 0) {
+                if let p = queue.current {
+                    PromptView(
+                        prompt: p, countryName: p.country.map(countryName), queued: queue.prompts.count - 1,
+                        expanded: queue.expanded, armDelay: queue.pickedByUser ? 0 : armDelay,
+                        toggleList: { queue.expanded.toggle() },
+                        decide: { decide(p, $0) }
+                    )
+                    .id(p.id)
+                }
+                if queue.expanded && queue.prompts.count > 1 {
+                    Divider()
+                    PendingList(queue: queue, decide: decide)
+                }
+            }
+            .frame(width: 460)
+        }
+    }
+
+    private struct PendingList: View {
+        @ObservedObject var queue: PromptQueue
+        let decide: (PromptRequest, PromptDecision?) -> Void
+
+        var body: some View {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(queue.groups, id: \.app.identity) { group in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: group.app.path))
+                                    .resizable().frame(width: 16, height: 16)
+                                Text(group.app.displayName).font(.subheadline).bold()
+                                Text("\(group.prompts.count)").font(.caption).foregroundColor(.secondary)
+                                Spacer()
+                                Button("Allow all") { decideAll(group.prompts, allow: true) }
+                                    .controlSize(.small)
+                                Button("Block all") { decideAll(group.prompts, allow: false) }
+                                    .controlSize(.small)
+                            }
+                            ForEach(group.prompts) { p in
+                                Row(prompt: p, selected: p.id == queue.currentID)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { queue.show(p.id, byUser: true) }
+                            }
+                        }
+                    }
+                }
+                .padding(12)
+            }
+            .frame(height: min(280, CGFloat(queue.prompts.count) * 24 + CGFloat(queue.groups.count) * 30 + 24))
+        }
+
+        /// Answers every prompt of one app with its most specific choice.
+        private func decideAll(_ prompts: [PromptRequest], allow: Bool) {
+            for p in prompts {
+                let scope: PromptScope = p.hostname == nil ? .ip : .host
+                decide(p, allow ? .allowAlways(scope) : .block(scope))
+            }
+        }
+
+        private struct Row: View {
+            let prompt: PromptRequest
+            let selected: Bool
+
+            var body: some View {
+                HStack(spacing: 6) {
+                    Circle().fill(prompt.held ? Color.orange : Color.secondary.opacity(0.5))
+                        .frame(width: 6, height: 6)
+                    Text(prompt.hostname ?? prompt.remote.description).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Text(verbatim: "\(prompt.proto.rawValue.uppercased()) \(prompt.remotePort)")
+                        .font(.caption).foregroundColor(.secondary)
+                    if let c = prompt.country { Text(c).font(.caption).foregroundColor(.secondary) }
+                }
+                .padding(.vertical, 3).padding(.horizontal, 6)
+                .background(selected ? Color.accentColor.opacity(0.18) : Color.clear)
+                .cornerRadius(4)
+            }
+        }
+    }
+
     struct PromptView: View {
         let prompt: PromptRequest
         let countryName: String?
         let queued: Int
+        var expanded = false
         var armDelay: TimeInterval = 1
+        var toggleList: () -> Void = {}
         /// Nil when dismissed without a decision.
         let decide: (PromptDecision?) -> Void
 
@@ -17,6 +159,8 @@
         @State private var armed = false
 
         private var destination: String { prompt.hostname ?? prompt.remote.description }
+        private var choices: [PromptChoice] { prompt.choices(countryName: countryName) }
+        private var choice: PromptChoice? { choices.first { $0.scope == scope } }
 
         var body: some View {
             VStack(alignment: .leading, spacing: 10) {
@@ -33,7 +177,10 @@
                         .font(.caption).foregroundColor(.secondary)
                     }
                     Spacer()
-                    if queued > 0 { Text("+\(queued) more").font(.caption).foregroundColor(.secondary) }
+                    if queued > 0 {
+                        Button(expanded ? "Hide list" : "+\(queued) more", action: toggleList)
+                            .help("Show every connection waiting for an answer")
+                    }
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Text("wants to connect to").font(.caption).foregroundColor(.secondary)
@@ -47,14 +194,13 @@
                         Text("Held by fail-closed mode until you decide.").font(.caption).foregroundColor(.orange)
                     }
                 }
-                Picker("Applies to", selection: $scope) {
-                    if prompt.hostname != nil {
-                        Text(destination).tag(PromptScope.host)
-                        Text(Domain.registrable(destination)).tag(PromptScope.domain)
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("Applies to", selection: $scope) {
+                        ForEach(choices, id: \.scope) { c in Text(c.title).tag(c.scope) }
                     }
-                    Text("IP \(prompt.remote.description)").tag(PromptScope.ip)
-                    if prompt.country != nil {
-                        Text("All of \(countryName ?? prompt.country!) (block only)").tag(PromptScope.country)
+                    if let c = choice {
+                        Text(c.detail).font(.caption).foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Text("Blocking applies to every app on this Mac: macOS only lets Informant filter by destination.")
@@ -63,16 +209,24 @@
                     Button("Ignore") { decide(nil) }
                     Spacer()
                     Button("Allow Once") { decide(.allowOnce) }.disabled(!armed)
-                    Button("Allow") { decide(.allowAlways(scope == .country ? .host : scope)) }
-                        .disabled(!armed || scope == .country)
+                    Button("Allow") { decide(.allowAlways(scope)) }
+                        .disabled(!armed || choice?.blockOnly == true)
                     Button("Block") { decide(.block(scope)) }.disabled(!armed)
                 }
             }
             .padding(16)
-            .frame(width: 440)
+            .frame(width: 460)
+            .onChange(of: prompt.hostname) { host in
+                // Never change the selection once the buttons can be clicked.
+                if host != nil && !armed { scope = .host }
+            }
             .onAppear {
                 if prompt.hostname == nil { scope = .ip }
-                DispatchQueue.main.asyncAfter(deadline: .now() + armDelay) { armed = true }
+                if armDelay <= 0 {
+                    armed = true
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + armDelay) { armed = true }
+                }
             }
         }
     }

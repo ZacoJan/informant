@@ -7,6 +7,8 @@ public enum IPC {
     public static let protocolVersion = 1
     public static let maxMessageSize = 8 * 1024 * 1024
     public static let authorizationRight = "com.informant.daemon.modify"
+    /// Reply to an answer for a prompt that expired or was already settled.
+    public static let promptNotPending = "prompt no longer pending"
 
     public static func encode<T: Encodable>(_ value: T) throws -> Data {
         let e = JSONEncoder()
@@ -27,6 +29,8 @@ public enum DaemonRequest: Codable, Sendable {
     case answerPrompt(id: UUID, decision: PromptDecision)
     case addRule(Rule)
     case removeRule(UUID)
+    /// Replaces the rule with the same id in one step.
+    case replaceRule(Rule)
     case updateSettings(Settings)
     case confirmFailClosed
     case revertFailClosed
@@ -36,7 +40,7 @@ public enum DaemonRequest: Codable, Sendable {
     /// Requests that weaken protection or change settings need admin approval.
     public var requiresAuthorization: Bool {
         switch self {
-        case .removeRule, .updateSettings, .setPanic: return true
+        case .removeRule, .replaceRule, .updateSettings, .setPanic: return true
         case .addRule(let r): return r.action == .allow
         case .snapshot, .answerPrompt, .confirmFailClosed, .revertFailClosed, .refreshFeeds: return false
         }

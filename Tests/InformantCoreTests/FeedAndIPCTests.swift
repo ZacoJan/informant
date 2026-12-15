@@ -123,6 +123,8 @@ final class FeedAndIPCTests: XCTestCase {
         XCTAssertTrue(DaemonRequest.updateSettings(Settings()).requiresAuthorization)
         XCTAssertTrue(DaemonRequest.setPanic(true).requiresAuthorization)
         XCTAssertTrue(DaemonRequest.removeRule(UUID()).requiresAuthorization)
+        // Replacing can undo a block, so even a new block needs approval.
+        XCTAssertTrue(DaemonRequest.replaceRule(Rule(action: .block, target: .domain("a.com"))).requiresAuthorization)
         XCTAssertTrue(DaemonRequest.addRule(Rule(action: .allow, target: .domain("a.com"))).requiresAuthorization)
         XCTAssertFalse(DaemonRequest.addRule(Rule(action: .block, target: .domain("a.com"))).requiresAuthorization)
         XCTAssertFalse(DaemonRequest.answerPrompt(id: UUID(), decision: .allowOnce).requiresAuthorization)

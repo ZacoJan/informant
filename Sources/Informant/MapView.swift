@@ -59,13 +59,13 @@
         var body: some View {
             HStack(spacing: 12) {
                 HStack(spacing: 4) {
-                    Circle().fill(Color.blue).frame(width: 8, height: 8); Text("allowed").font(.caption)
+                    Circle().fill(Color.blue.opacity(0.85)).frame(width: 8, height: 8); Text("allowed").font(.caption)
                 }
                 HStack(spacing: 4) {
                     Circle().fill(Color.red).frame(width: 8, height: 8); Text("blocked").font(.caption)
                 }
                 HStack(spacing: 4) {
-                    Rectangle().fill(Color.red.opacity(0.35)).frame(width: 12, height: 8);
+                    Rectangle().fill(Color.red.opacity(0.28)).frame(width: 12, height: 8);
                     Text("blocked country").font(.caption)
                 }
             }
@@ -151,7 +151,8 @@
         override var isFlipped: Bool { true }
 
         private func mapRect() -> CGRect {
-            let b = bounds.insetBy(dx: 8, dy: 8)
+            let inset: CGFloat = bounds.width > 400 ? 8 : 2
+            let b = bounds.insetBy(dx: inset, dy: inset)
             var w = b.width, h = w / CGFloat(Robinson.aspect)
             if h > b.height { h = b.height; w = h * CGFloat(Robinson.aspect) }
             return CGRect(x: b.midX - w / 2, y: b.midY - h / 2, width: w, height: h)
@@ -182,45 +183,65 @@
             let r = mapRect()
             if pathsSize != bounds.size || paths.isEmpty { buildPaths(r) }
 
-            NSColor.windowBackgroundColor.setFill()
+            WorldMapNSView.ocean.setFill()
             bounds.fill()
-            let land = NSColor.tertiaryLabelColor.withAlphaComponent(0.25).cgColor
-            let border = NSColor.separatorColor.cgColor
             for (code, path) in paths {
                 ctx.addPath(path)
-                let fill: CGColor
+                let fill: NSColor
                 if blocked.contains(code) {
-                    fill = NSColor.systemRed.withAlphaComponent(0.35).cgColor
+                    fill = NSColor.systemRed.withAlphaComponent(0.28)
                 } else if code == selected {
-                    fill = NSColor.controlAccentColor.withAlphaComponent(0.35).cgColor
+                    fill = NSColor.controlAccentColor.withAlphaComponent(0.28)
                 } else {
-                    fill = land
+                    fill = WorldMapNSView.land
                 }
-                ctx.setFillColor(fill)
-                ctx.setStrokeColor(border)
-                ctx.setLineWidth(0.5)
+                ctx.setFillColor(fill.cgColor)
+                ctx.setStrokeColor(WorldMapNSView.border.cgColor)
+                ctx.setLineWidth(r.width > 400 ? 0.6 : 0.3)
                 ctx.drawPath(using: .fillStroke)
             }
 
+            // Dots scale with the map, so the small menu-bar map stays readable.
+            let scale = min(1, max(0.35, r.width / 760))
             let maxCount = max(1, counts.values.map { $0.allowed + $0.blocked }.max() ?? 1)
-            for (code, c) in counts {
+            let sorted = counts.sorted { $0.value.allowed + $0.value.blocked > $1.value.allowed + $1.value.blocked }
+            for (code, c) in sorted {
                 guard let country = map.country(code) else { continue }
                 let p = point(lon: country.labelLon, lat: country.labelLat, in: r)
                 let total = c.allowed + c.blocked
-                let radius = 3 + 12 * sqrt(CGFloat(total) / CGFloat(maxCount))
+                let radius = (3.5 + 11 * sqrt(CGFloat(total) / CGFloat(maxCount))) * scale
+                let dot = CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2)
                 let color = c.blocked > 0 && c.allowed == 0 ? NSColor.systemRed : NSColor.systemBlue
-                ctx.setFillColor(color.withAlphaComponent(0.55).cgColor)
-                ctx.fillEllipse(in: CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2))
-                if c.blocked > 0 && c.allowed > 0 {
-                    ctx.setStrokeColor(NSColor.systemRed.cgColor)
-                    ctx.setLineWidth(2)
-                    ctx.strokeEllipse(
-                        in: CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2))
-                }
+                ctx.setFillColor(color.withAlphaComponent(0.85).cgColor)
+                ctx.fillEllipse(in: dot)
+                ctx.setStrokeColor(
+                    c.blocked > 0 && c.allowed > 0 ? NSColor.systemRed.cgColor : WorldMapNSView.ocean.cgColor)
+                ctx.setLineWidth(c.blocked > 0 && c.allowed > 0 ? 2 * scale + 0.5 : 1)
+                ctx.strokeEllipse(in: dot)
             }
         }
 
+        // Light land on a pale background, so the coloured dots stand out.
+        static let ocean = NSColor(name: nil) { a in
+            a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(calibratedWhite: 0.13, alpha: 1)
+                : NSColor(calibratedRed: 0.97, green: 0.98, blue: 0.99, alpha: 1)
+        }
+        static let land = NSColor(name: nil) { a in
+            a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(calibratedWhite: 0.27, alpha: 1)
+                : NSColor(calibratedRed: 0.88, green: 0.9, blue: 0.92, alpha: 1)
+        }
+        static let border = NSColor(name: nil) { a in
+            a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(calibratedWhite: 0.2, alpha: 1) : NSColor.white
+        }
+
+        /// Called instead of country selection when set (the menu-bar map).
+        var onClick: (() -> Void)?
+
         override func mouseDown(with event: NSEvent) {
+            if let click = onClick { return click() }
             let p = convert(event.locationInWindow, from: nil)
             let hit = paths.first { $0.value.contains(p) }?.key
             onSelect?(hit)

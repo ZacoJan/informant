@@ -71,7 +71,33 @@
                 ("banner-pf-error", AnyView(StatusBanner(client: pfErrorClient)), NSSize(width: 1000, height: 50)),
                 ("map-no-selection", AnyView(MapTab(client: client, geo: geo)), NSSize(width: 1000, height: 560)),
             ]
-            let allScreens = screens + extra
+            let queue = PromptQueue()
+            for p in sample.queue { queue.add(p) }
+            queue.expanded = true
+            let center = PromptCenterView(queue: queue, countryName: { geo.name($0) }, armDelay: 0) { _, _ in }
+            var rangeDraft = RuleDraft()
+            rangeDraft.kind = .range
+            rangeDraft.text = "210.0.0.0/18"
+            rangeDraft.app = Sample.curl.identity
+            let apps = [
+                (identity: Sample.curl.identity, name: "curl"), (identity: Sample.slack.identity, name: "Slack"),
+            ]
+            let header = MenuHeaderView(map: geo.map) {}
+            header.update(client: client, counts: sample.counts)
+            let more: [(String, AnyView, NSSize)] = [
+                ("prompt-list", AnyView(center), NSSize(width: 460, height: 560)),
+                (
+                    "rule-editor", AnyView(RuleEditor(draft: rangeDraft, apps: apps, save: { _, _ in }, cancel: {})),
+                    NSSize(width: 520, height: 470)
+                ),
+                (
+                    "rule-editor-website",
+                    AnyView(RuleEditor(draft: RuleDraft(), apps: apps, save: { _, _ in }, cancel: {})),
+                    NSSize(width: 520, height: 380)
+                ),
+                ("menu-header", AnyView(ViewWrapper(view: header)), NSSize(width: 400, height: 128)),
+            ]
+            let allScreens = screens + extra + more
             var failures = 0
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
                 for (name, view, size) in allScreens {
@@ -133,6 +159,13 @@
             window.orderOut(nil)
             guard let png = rep.representation(using: .png, properties: [:]) else { return false }
             return FileManager.default.createFile(atPath: path, contents: png)
+        }
+
+        /// Hosts an AppKit view in a SwiftUI screen.
+        struct ViewWrapper: NSViewRepresentable {
+            let view: NSView
+            func makeNSView(context: Context) -> NSView { view }
+            func updateNSView(_ v: NSView, context: Context) {}
         }
 
         /// Sample data covering every visual state.
@@ -242,6 +275,25 @@
                         verdict: r.6)
                 }
             }
+
+            /// Several waiting prompts from two apps, for the list view.
+            var queue: [PromptRequest] {
+                [prompt, heldPrompt]
+                    + ["api.github.com", "objects.githubusercontent.com", "codeload.github.com"].map {
+                        PromptRequest(
+                            app: Sample.curl, remote: IPAddress("140.82.112.6")!, remotePort: 443, proto: .tcp,
+                            hostname: $0, country: "US", held: false)
+                    }
+                    + [
+                        PromptRequest(
+                            app: Sample.slack, remote: IPAddress("3.120.0.17")!, remotePort: 443, proto: .tcp,
+                            hostname: "edgeapi.slack.com", country: "DE", held: false)
+                    ]
+            }
+
+            let counts: [String: (allowed: Int, blocked: Int)] = [
+                "US": (40, 2), "DE": (12, 0), "NL": (6, 1), "RU": (0, 3), "JP": (4, 0), "BR": (3, 0), "AU": (2, 0),
+            ]
 
             let prompt = PromptRequest(
                 app: Sample.curl, remote: IPAddress("185.199.108.133")!, remotePort: 443, proto: .tcp,

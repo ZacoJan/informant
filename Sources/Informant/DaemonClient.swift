@@ -88,8 +88,8 @@
                 history.record(batch)
                 flows = FlowEvent.merge(flows, batch, limit: maxFlows)
             case .prompt(let p):
-                guard !prompts.contains(where: { $0.id == p.id }) else { return }
-                prompts.append(p)
+                // Sent again when the website's name becomes known.
+                if let i = prompts.firstIndex(where: { $0.id == p.id }) { prompts[i] = p } else { prompts.append(p) }
                 onPrompt?(p)
             case .promptResolved(let id):
                 prompts.removeAll { $0.id == id }
@@ -125,7 +125,8 @@
             proxy.request(data, authorization: authData) { [weak self] reply in
                 let resp = (try? IPC.decode(DaemonResponse.self, from: reply)) ?? .error("bad reply")
                 DispatchQueue.main.async {
-                    if case .error(let msg) = resp { self?.lastError = msg }
+                    // Another answer already covered this prompt: nothing went wrong.
+                    if case .error(let msg) = resp, msg != IPC.promptNotPending { self?.lastError = msg }
                     completion?(resp)
                 }
             }

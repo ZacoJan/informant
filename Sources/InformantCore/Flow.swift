@@ -30,6 +30,14 @@ public struct AppInfo: Hashable, Codable, Sendable {
         }
         return String(String.UnicodeScalarView(printable.prefix(max(0, limit))))
     }
+
+    /// A readable name from an identity: "apple:com.apple.Safari" gives "Safari".
+    public static func shortName(identity: String) -> String {
+        if identity.contains("/") { return cleanName(String(identity.split(separator: "/").last ?? "")) }
+        let id = identity.split(separator: ":").last ?? ""
+        let last = id.split(separator: ".").last.map(String.init) ?? ""
+        return last.isEmpty ? identity : cleanName(last)
+    }
 }
 
 public enum FlowState: String, Codable, Sendable {
@@ -152,8 +160,21 @@ public enum PromptScope: String, Codable, CaseIterable, Sendable {
     case domain
     /// The IP address only.
     case ip
+    /// The surrounding small network: 256 IPv4 addresses (/24) or an IPv6 /64.
+    case nearby
+    /// The surrounding large network: 65,536 IPv4 addresses (/16) or an IPv6 /48.
+    case wide
     /// The destination's whole country (block only).
     case country
+
+    /// Prefix length used by the network scopes.
+    public func prefix(for family: IPAddress.Family) -> Int? {
+        switch self {
+        case .nearby: return family == .v4 ? 24 : 64
+        case .wide: return family == .v4 ? 16 : 48
+        default: return nil
+        }
+    }
 }
 
 public enum PromptDecision: Hashable, Codable, Sendable {
@@ -207,6 +228,9 @@ public struct PromptRequest: Hashable, Codable, Identifiable, Sendable {
             return .network(CIDR(host: remote.unmapped))
         case .ip:
             return .network(CIDR(host: remote.unmapped))
+        case .nearby, .wide:
+            let ip = remote.unmapped
+            return CIDR(address: ip, prefix: scope.prefix(for: ip.family)!).map { .network($0) }
         case .country:
             return nil
         }

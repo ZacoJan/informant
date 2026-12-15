@@ -74,17 +74,20 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
     /// The app the rule was made for. Blocking applies to every app (pf cannot
     /// see processes); this only stops prompts for this app.
     public var appIdentity: String?
+    /// The app's display name, for showing the rule.
+    public var appName: String?
     public var created: Date
     public var note: String?
 
     public init(
         id: UUID = UUID(), action: RuleAction, target: RuleTarget, appIdentity: String? = nil,
-        created: Date = Date(), note: String? = nil
+        appName: String? = nil, created: Date = Date(), note: String? = nil
     ) {
         self.id = id
         self.action = action
         self.target = target
         self.appIdentity = appIdentity
+        self.appName = appName
         self.created = created
         self.note = note
     }
@@ -102,6 +105,8 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
         }
         if let note = r.note, note.count > 200 { r.note = String(note.prefix(200)) }
         if let app = r.appIdentity, app.utf8.count > 1024 { throw ValidationError("app identity too long") }
+        if r.appIdentity == nil { r.appName = nil }
+        r.appName = r.appName.map { AppInfo.cleanName($0, limit: 64) }
         return r
     }
 
@@ -210,6 +215,25 @@ public struct Config: Codable, Equatable, Sendable {
     public var panic = false
 
     public init() {}
+
+    /// True if a rule or the country blocklist already settles what happens to
+    /// this connection, so there is nothing to ask. Blocks settle it for every app.
+    public func settles(app: String, ip: IPAddress, hostname: String?, country: String?) -> Bool {
+        if let c = country, settings.blockedCountries.contains(c) { return true }
+        return rules.contains {
+            ($0.action == .block || $0.appIdentity == nil || $0.appIdentity == app)
+                && $0.matches(ip: ip, hostname: hostname)
+        }
+    }
+
+    /// Replaces the rule with the same id, keeping its place in the list.
+    public mutating func replaceRule(_ rule: Rule) throws {
+        guard let i = rules.firstIndex(where: { $0.id == rule.id }) else {
+            throw ValidationError("this rule no longer exists")
+        }
+        rules[i] = rule
+        rules.removeAll { $0.id != rule.id && $0.target == rule.target && $0.appIdentity == rule.appIdentity }
+    }
 
     public func validated() throws -> Config {
         guard version == Config.currentVersion else { throw ValidationError("unsupported config version \(version)") }

@@ -42,6 +42,7 @@
         private var nextFlowID: UInt64 = 1
 
         private var prompts: [PromptRequest] = []
+        private var unnamed = UnnamedFlows()
         private var failClosedDeadline: Date?
         private var policyDirty = false
         private var lastImmediateRebuild: Date?
@@ -106,12 +107,11 @@
                     return .snapshot(snapshot(flowLimit: max(0, min(limit, 4096))))
 
                 case .answerPrompt(let id, let decision):
-                    guard let idx = prompts.firstIndex(where: { $0.id == id }) else {
-                        return .error("prompt no longer pending")
+                    guard let prompt = prompts.first(where: { $0.id == id }) else {
+                        return .error(IPC.promptNotPending)
                     }
-                    try apply(decision, to: prompts[idx])
-                    prompts.remove(at: idx)
-                    server?.broadcast(.promptResolved(id))
+                    try apply(decision, to: prompt)
+                    resolvePrompts { $0.id == id }
 
                 case .addRule(let rule):
                     let r = try rule.validated()
@@ -120,9 +120,12 @@
                         guard c.rules.count < Config.maxRules else { throw ValidationError("rule limit reached") }
                         c.rules.append(r)
                     }
-                    if r.action == .block, case .network(let c) = r.target, c.prefix == c.family.bitWidth {
-                        pf.killStates(to: c.network)
-                    }
+                    killStates(for: r)
+
+                case .replaceRule(let rule):
+                    let r = try rule.validated()
+                    try mutateConfig { try $0.replaceRule(r) }
+                    killStates(for: r)
 
                 case .removeRule(let id):
                     try mutateConfig { $0.rules.removeAll { $0.id == id } }
@@ -197,7 +200,20 @@
                 trackedFlows: flows.count)
         }
 
+        /// Cuts connections that were open before a single-address block.
+        private func killStates(for r: Rule) {
+            if r.action == .block, case .network(let c) = r.target, c.isHost { pf.killStates(to: c.network) }
+        }
+
         // MARK: Prompts
+
+        /// Drops waiting prompts that need no answer any more and tells the app.
+        private func resolvePrompts(where done: (PromptRequest) -> Bool) {
+            let resolved = prompts.filter(done)
+            guard !resolved.isEmpty else { return }
+            prompts.removeAll { p in resolved.contains { $0.id == p.id } }
+            for p in resolved { server?.broadcast(.promptResolved(p.id)) }
+        }
 
         private func apply(_ decision: PromptDecision, to p: PromptRequest) throws {
             let destKey = "\(p.app.pid)|\(p.hostname.map(Domain.registrable) ?? p.remote.description)"
@@ -210,7 +226,9 @@
                 }
             case .allowAlways(let scope):
                 guard let target = p.target(for: scope) else { throw ValidationError("scope not valid for allow") }
-                let rule = try Rule(action: .allow, target: target, appIdentity: p.app.identity).validated()
+                let rule = try Rule(
+                    action: .allow, target: target, appIdentity: p.app.identity, appName: p.app.displayName
+                ).validated()
                 try mutateConfig { c in
                     guard c.rules.count < Config.maxRules else { throw ValidationError("rule limit reached") }
                     c.rules.append(rule)
@@ -223,7 +241,9 @@
                     }
                 } else {
                     guard let target = p.target(for: scope) else { throw ValidationError("invalid scope") }
-                    let rule = try Rule(action: .block, target: target, appIdentity: p.app.identity).validated()
+                    let rule = try Rule(
+                        action: .block, target: target, appIdentity: p.app.identity, appName: p.app.displayName
+                    ).validated()
                     try mutateConfig { c in
                         guard c.rules.count < Config.maxRules else { throw ValidationError("rule limit reached") }
                         c.rules.append(rule)
@@ -247,12 +267,7 @@
                 let hostname = e.hostname ?? self.dns.name(for: ip)
                 let destKey = "\(e.app.pid)|\(hostname.map(Domain.registrable) ?? ip.description)"
                 if self.allowOnce[destKey] != nil { return }
-                if self.config.rules.contains(where: {
-                    ($0.appIdentity == nil || $0.appIdentity == e.app.identity)
-                        && $0.matches(ip: ip, hostname: hostname)
-                }) {
-                    return
-                }
+                if self.config.settles(app: e.app.identity, ip: ip, hostname: hostname, country: e.country) { return }
                 let req = PromptRequest(
                     app: e.app, remote: ip, remotePort: e.remotePort, proto: e.proto,
                     hostname: hostname, country: e.country, held: !e.verdict.allowed)
@@ -309,6 +324,7 @@
                     verdict: policy.evaluate(ip: s.remote, port: s.remotePort, proto: s.proto, interface: s.interface))
                 nextFlowID += 1
                 if s.state != .closed { flows[s.key] = Tracked(event: ev, prompted: true) }
+                if hostname == nil { unnamed.add(ip: s.remote.unmapped, key: s.key, id: ev.id) }
                 emit(ev)
                 maybePrompt(ev)
             }
@@ -331,6 +347,7 @@
         private func dnsRecord(ip rawIP: IPAddress, ttl: UInt32, name: String) {
             let ip = rawIP.unmapped
             dns.insert(ip: ip, name: name)
+            nameRecentFlows(to: ip, name)
             guard !domainRuleIPs.contains(ip) else { return }
             var block = false, allow = false
             for r in config.rules {
@@ -346,6 +363,35 @@
                 if block { pf.addToTable(PFCompiler.Table.block, ip) }
             }
             rebuildPolicy(now: false)
+        }
+
+        /// Names connections and prompts that were seen just before their DNS answer.
+        private func nameRecentFlows(to ip: IPAddress, _ name: String) {
+            for u in unnamed.take(ip: ip) {
+                if var t = flows[u.key], t.event.id == u.id {
+                    t.event.hostname = name
+                    flows[u.key] = t
+                    emit(t.event)
+                } else if var e = recent.elements.last(where: { $0.id == u.id }) {
+                    e.hostname = name
+                    emit(e)
+                }
+            }
+            let now = Date()
+            for p in prompts
+            where p.hostname == nil && p.remote.unmapped == ip && now.timeIntervalSince(p.created) <= unnamed.window {
+                var named = p
+                named.hostname = name
+                // Already asking this app about the same website, or a rule covers it.
+                if prompts.contains(where: { $0.id != p.id && $0.coalescingKey == named.coalescingKey })
+                    || config.settles(app: p.app.identity, ip: p.remote, hostname: name, country: p.country)
+                {
+                    resolvePrompts { $0.id == p.id }
+                } else if let i = prompts.firstIndex(where: { $0.id == p.id }) {
+                    prompts[i] = named
+                    server?.broadcast(.prompt(named))
+                }
+            }
         }
 
         // MARK: Policy
@@ -448,6 +494,10 @@
             config = c
             if countriesChanged { rebuildCountries() }
             rebuildPolicy(now: true)
+            // One answer can cover other waiting prompts, such as a whole country.
+            resolvePrompts {
+                config.settles(app: $0.app.identity, ip: $0.remote, hostname: $0.hostname, country: $0.country)
+            }
             server?.broadcast(.config(config))
             server?.broadcast(.status(status()))
         }
@@ -518,6 +568,7 @@
             tempAllow = tempAllow.filter { $0.value > now }
             allowOnce = allowOnce.filter { $0.value > now }
             snoozed = snoozed.filter { $0.value > now }
+            unnamed.prune(now: now)
             // Unanswered prompts expire. In fail-open mode the connection continues.
             let expired = prompts.filter { now.timeIntervalSince($0.created) > 120 }
             for p in expired {

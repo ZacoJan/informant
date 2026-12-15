@@ -1,3 +1,5 @@
+import Foundation
+
 /// Bounded IP-to-hostname cache filled from DNS answers. When full, the
 /// oldest entry is dropped.
 public struct DNSCache {
@@ -26,6 +28,41 @@ public struct DNSCache {
     public var count: Int { map.count }
 
     public var entries: [(IPAddress, String)] { map.map { ($0.key, $0.value) } }
+}
+
+/// Connections seen before their DNS answer was read. A name is only given to
+/// recent ones: later, the same address may belong to another website.
+public struct UnnamedFlows {
+    public struct Entry: Equatable, Sendable {
+        public let key: String
+        public let id: UInt64
+        let time: Date
+    }
+
+    private var entries: [IPAddress: [Entry]] = [:]
+    public let window: TimeInterval
+
+    public init(window: TimeInterval = 5) { self.window = window }
+
+    public var isEmpty: Bool { entries.isEmpty }
+
+    public mutating func add(ip: IPAddress, key: String, id: UInt64, now: Date = Date()) {
+        if entries.count >= 1000 { prune(now: now) }
+        guard entries.count < 1000, entries[ip, default: []].count < 100 else { return }
+        entries[ip, default: []].append(Entry(key: key, id: id, time: now))
+    }
+
+    /// Removes and returns the recent connections to `ip`.
+    public mutating func take(ip: IPAddress, now: Date = Date()) -> [Entry] {
+        (entries.removeValue(forKey: ip) ?? []).filter { now.timeIntervalSince($0.time) <= window }
+    }
+
+    public mutating func prune(now: Date = Date()) {
+        entries = entries.compactMapValues { list in
+            let kept = list.filter { now.timeIntervalSince($0.time) <= window }
+            return kept.isEmpty ? nil : kept
+        }
+    }
 }
 
 /// Fixed-size ring buffer. `elements` is ordered oldest first.

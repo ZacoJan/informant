@@ -17,9 +17,14 @@
         private var statusItem: NSStatusItem!
         private var window: NSWindow?
         private var promptPanel: NSPanel?
-        private var currentPrompt: PromptRequest?
-        private var promptQueue: [PromptRequest] = []
+        let promptQueue = PromptQueue()
+        private var promptCancellables = Set<AnyCancellable>()
         private var shownRevertDeadline: Date?
+        private var lastHourCounts: [String: (allowed: Int, blocked: Int)] = [:]
+        private lazy var menuHeader = MenuHeaderView(map: geo.map) { [weak self] in
+            self?.statusItem.menu?.cancelTracking()
+            self?.openWindow()
+        }
         private var cancellables = Set<AnyCancellable>()
 
         func applicationDidFinishLaunching(_ notification: Notification) {
@@ -48,12 +53,13 @@
             let header = NSMenuItem(
                 title: client.connected ? "Informant is running" : "Informant: daemon not connected",
                 action: nil, keyEquivalent: "")
-            header.isEnabled = false
+            header.view = menuHeader
+            menuHeader.update(client: client, counts: lastHourCounts)
             menu.addItem(header)
-            if let s = client.status, let err = s.pfError {
-                let e = NSMenuItem(title: "⚠︎ " + String(err.prefix(60)), action: nil, keyEquivalent: "")
-                e.isEnabled = false
-                menu.addItem(e)
+            client.history.countryCounts(hours: 1) { [weak self] counts in
+                guard let self = self else { return }
+                self.lastHourCounts = counts
+                self.menuHeader.update(client: self.client, counts: counts)
             }
             menu.addItem(.separator())
             menu.addItem(item("Open Informant…", #selector(openWindow), key: "o"))
@@ -162,32 +168,28 @@
         // MARK: Prompts
 
         private func enqueuePrompt(_ p: PromptRequest) {
-            guard currentPrompt?.id != p.id, !promptQueue.contains(where: { $0.id == p.id }) else { return }
-            promptQueue.append(p)
-            showNextPrompt()
+            promptQueue.add(p)
+            showPromptPanel()
         }
 
         private func promptResolved(_ id: UUID) {
-            promptQueue.removeAll { $0.id == id }
-            if currentPrompt?.id == id {
-                closePrompt()
-                showNextPrompt()
-            }
+            promptQueue.remove(id)
+            if promptQueue.isEmpty { closePrompt() } else { resizePromptPanel() }
         }
 
-        private func showNextPrompt() {
-            guard currentPrompt == nil, !promptQueue.isEmpty else { return }
-            let p = promptQueue.removeFirst()
-            currentPrompt = p
-            let view = PromptView(prompt: p, countryName: p.country.flatMap { geo.name($0) }, queued: promptQueue.count)
-            { [weak self] decision in
+        private func showPromptPanel() {
+            if promptPanel != nil {
+                resizePromptPanel()
+                return
+            }
+            let view = PromptCenterView(queue: promptQueue, countryName: { [geo] in geo.name($0) }) {
+                [weak self] prompt, decision in
                 guard let self = self else { return }
-                if let d = decision { self.client.answer(p, d) }
-                self.closePrompt()
-                self.showNextPrompt()
+                if let d = decision { self.client.answer(prompt, d) }
+                self.promptResolved(prompt.id)
             }
             let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 440, height: 260),
+                contentRect: NSRect(x: 0, y: 0, width: 460, height: 280),
                 styleMask: [.titled, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: false)
             panel.title = "Informant"
             panel.level = .floating
@@ -195,18 +197,32 @@
             panel.hidesOnDeactivate = false
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             panel.contentView = NSHostingView(rootView: view)
-            if let screen = NSScreen.main {
-                let f = screen.visibleFrame
-                panel.setFrameOrigin(NSPoint(x: f.maxX - 460, y: f.maxY - 280))
-            }
-            panel.orderFrontRegardless()
             promptPanel = panel
+            resizePromptPanel()
+            panel.orderFrontRegardless()
+            // The list, and the prompt shown, change the panel's height.
+            promptQueue.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in
+                DispatchQueue.main.async { self?.resizePromptPanel() }
+            }.store(in: &promptCancellables)
+        }
+
+        /// Fits the panel to its content, keeping it in the top-right corner.
+        private func resizePromptPanel() {
+            guard let panel = promptPanel, let host = panel.contentView else { return }
+            host.layoutSubtreeIfNeeded()
+            let size = host.fittingSize
+            let frame = panel.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+            let screen = (panel.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+            panel.setFrame(
+                NSRect(
+                    x: screen.maxX - frame.width - 20, y: screen.maxY - frame.height - 20,
+                    width: frame.width, height: frame.height), display: true)
         }
 
         private func closePrompt() {
+            promptCancellables.removeAll()
             promptPanel?.close()
             promptPanel = nil
-            currentPrompt = nil
         }
     }
 

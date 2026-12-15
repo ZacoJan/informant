@@ -10,7 +10,8 @@ It needs **no Apple Developer ID**, either to build or to install.
 
 ## Features
 - **Per-app connection monitor.** See every TCP/UDP connection with the app, code-signing identity, hostname, country and traffic.
-- **Ask mode.** A prompt appears for each new app → destination pair: *Allow once*, *Allow*, or *Block* (for the host, domain, IP or whole country).
+- **Ask mode.** A prompt appears for each new app → destination pair: *Allow once*, *Allow*, or *Block*. A choice can cover the website (every server it uses), the whole domain, one address, the nearby network (256 addresses), a wider network (65,536) or the whole country. When several connections are waiting, *+N more* lists them all, grouped by app.
+- **Rules for everyone, or per app.** Add a rule for a website, an address or a range of addresses in plain language, or type CIDR notation such as `210.0.0.0/18`. Rules are grouped by the app they were made for.
 - **Offline world map.** Destinations are plotted by country. GeoIP and map data ship with the app, so no lookups leave your Mac.
 - **Country blocklist.** For example, one click blocks Russia and North Korea.
 - **Threat-feed blocklists (opt-in).** abuse.ch Feodo Tracker, Spamhaus DROP/DROPv6, Emerging Threats compromised hosts, FireHOL level 1, or your own HTTPS list.

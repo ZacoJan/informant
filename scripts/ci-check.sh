@@ -117,9 +117,9 @@ monitor)
     json '[f for f in s["flows"] if f["app"]["path"]=="/usr/bin/curl" and f.get("hostname")=="speed.cloudflare.com"][-1]' 4096
     kill "$cpid" 2>/dev/null || true
     say "a connection shorter than the refresh interval is still seen"
-    curl -s -o /dev/null -m 6 https://www.iana.org || true
+    curl -s -o /dev/null -m 6 -w 'curl: %{http_code} from %{remote_ip} in %{time_total}s\n' https://www.iana.org || true
     short() { json '[f for f in s["flows"] if f["app"]["path"]=="/usr/bin/curl" and f.get("hostname")=="www.iana.org"][-1]["remote"]' 4096; }
-    wait_for 10 "short-lived curl flow to www.iana.org" short
+    ( wait_for 10 "short-lived curl flow to www.iana.org" short ) || { diagnose; json 's["status"]'; exit 1; }
     names="$(json 's["status"]["dnsNames"]')"
     [ "$names" -gt 0 ] || die "no DNS names learned"
     json 's["status"]'
@@ -280,7 +280,9 @@ helpers)
     newpid() { p="$(pgrep -x informant-dns)" && [ "$p" != "$old" ]; }
     wait_for 20 "helper restarted" newpid
     new="$(pgrep -x informant-dns)"
-    [ "$(ps -o user= -p "$new" | tr -d ' ')" = nobody ] || die "restarted helper not running as nobody"
+    # It starts as root and switches user before reading any traffic.
+    as_nobody() { [ "$(ps -o user= -p "$new" | tr -d ' ')" = nobody ]; }
+    wait_for 5 "restarted helper running as nobody" as_nobody
     say "network change restarts the helper without blocking the daemon"
     old="$new"
     sudo ifconfig feth0 create
@@ -360,6 +362,36 @@ decisions)
     json 's["config"]["rules"][-1]'
     [ "$(json 's["config"]["rules"][-1]["action"]')" = allow ] || die "no allow rule created"
     unrule "$(json 's["config"]["rules"][-1]["id"]')"
+    say "Block the nearby network (/24) from a prompt"
+    flush_dns
+    cli answer-prompt "www.python.org,$(ips www.python.org)" '{"block":{"_0":"nearby"}}' 40 > /tmp/answer.txt &
+    apid=$!; reachable www.python.org || true
+    wait "$apid" || { cat /tmp/answer.txt; diagnose; die "prompt for www.python.org not answered"; }
+    net="$(json 's["config"]["rules"][-1]["target"]["network"]["_0"]')"
+    echo "rule: $net ($(json 's["config"]["rules"][-1].get("appName")'))"
+    case "$net" in */24) ;; *) die "nearby block did not create a /24 rule: $net" ;; esac
+    [ "$(json 's["config"]["rules"][-1].get("appName")')" = curl ] || die "rule does not name the app"
+    sudo pfctl -a "$ANCHOR" -t inf_block -T show | grep -q "${net}" || die "range not in the pf block table"
+    other="$(python3 -c "import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1]); print(n.network_address+7)" "$net")"
+    sudo pfctl -a "$ANCHOR" -t inf_block -T test "$other" || die "another address in the range is not blocked"
+    unrule "$(json 's["config"]["rules"][-1]["id"]')"
+    say "One answer clears the other waiting prompts it covers"
+    quad9() { json 'sorted(p["remote"] for p in s["prompts"] if p["remote"] in ("9.9.9.9", "9.9.9.10"))'; }
+    for ip in 9.9.9.9 9.9.9.10; do reachable "$ip" || true; done
+    both() { [ "$(quad9)" = "['9.9.9.10', '9.9.9.9']" ]; }
+    wait_for 15 "prompts for both addresses" both
+    cli answer-prompt 9.9.9.9 '{"block":{"_0":"nearby"}}' 10 | grep -q '^ok$' || die "block refused"
+    [ "$(quad9)" = "[]" ] || die "covered prompt still waiting: $(quad9)"
+    say "Editing a rule replaces it, and a refused edit keeps the old one"
+    rid="$(json 's["config"]["rules"][-1]["id"]')"
+    edit() { cli request "{\"replaceRule\":{\"_0\":{\"id\":\"$rid\",\"action\":\"block\",\"target\":{\"network\":{\"_0\":\"$1\"}},\"created\":0}}}"; }
+    target() { json '[r["target"]["network"]["_0"] for r in s["config"]["rules"] if r["id"] == "'"$rid"'"]'; }
+    if edit 0.0.0.0/0; then die "a block on every address was accepted"; fi
+    [ "$(target)" = "['9.9.9.0/24']" ] || die "refused edit changed the rule: $(target)"
+    edit 192.0.2.0/24
+    [ "$(target)" = "['192.0.2.0/24']" ] || die "rule not edited: $(target)"
+    sudo pfctl -a "$ANCHOR" -t inf_block -T show | grep -q 9.9.9.0/24 && die "old range still blocked after the edit"
+    unrule "$rid"
     say "Block the whole country from a prompt"
     if reachable ya.ru; then
         flush_dns
@@ -380,7 +412,7 @@ decisions)
     no_prompt() { ! has_prompt; }
     wait_for 170 "prompt expired" no_prompt
     settings '{"mode":"silent"}'
-    echo "ok: allow always, block country and expiry from prompts"
+    echo "ok: allow always, block range, block country and expiry from prompts"
     ;;
 
 held)

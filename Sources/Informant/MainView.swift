@@ -90,72 +90,30 @@
                     .contextMenu {
                         Button("Block \(e.hostname ?? e.remote.description)") {
                             let target: RuleTarget = e.hostname.map { .domain($0) } ?? .network(CIDR(host: e.remote))
-                            client.send(.addRule(Rule(action: .block, target: target, appIdentity: e.app.identity)))
+                            client.send(
+                                .addRule(
+                                    Rule(
+                                        action: .block, target: target, appIdentity: e.app.identity,
+                                        appName: e.app.displayName)))
                         }
                         Button("Block IP \(e.remote.description)") {
                             client.send(
                                 .addRule(
                                     Rule(
                                         action: .block, target: .network(CIDR(host: e.remote)),
-                                        appIdentity: e.app.identity)))
+                                        appIdentity: e.app.identity, appName: e.app.displayName)))
                         }
                         Button("Allow \(e.hostname ?? e.remote.description)") {
                             let target: RuleTarget = e.hostname.map { .domain($0) } ?? .network(CIDR(host: e.remote))
-                            client.send(.addRule(Rule(action: .allow, target: target, appIdentity: e.app.identity)))
+                            client.send(
+                                .addRule(
+                                    Rule(
+                                        action: .allow, target: target, appIdentity: e.app.identity,
+                                        appName: e.app.displayName)))
                         }
                     }
                 }
             }
-        }
-    }
-
-    struct RulesView: View {
-        @ObservedObject var client: DaemonClient
-        @State private var newTarget = ""
-        @State private var newAction = RuleAction.block
-
-        var body: some View {
-            VStack(alignment: .leading) {
-                HStack {
-                    Picker("", selection: $newAction) {
-                        Text("Block").tag(RuleAction.block)
-                        Text("Allow").tag(RuleAction.allow)
-                    }.frame(width: 100)
-                    TextField("domain, IP or CIDR (e.g. example.com, 203.0.113.0/24)", text: $newTarget)
-                    Button("Add") { add() }.disabled(newTarget.isEmpty)
-                }
-                List(client.config.rules.sorted { $0.created > $1.created }) { r in
-                    HStack {
-                        Text(r.action == .allow ? "Allow" : "Block")
-                            .foregroundColor(r.action == .allow ? .green : .red).frame(width: 50, alignment: .leading)
-                        Text(r.target.description).font(.system(.body, design: .monospaced))
-                        Spacer()
-                        Text(r.appIdentity.map { "from " + $0 } ?? "all apps").font(.caption).foregroundColor(
-                            .secondary
-                        ).lineLimit(1)
-                        Button("Remove") { client.send(.removeRule(r.id)) }
-                    }
-                }
-                Text(
-                    "Rules apply to destinations for all apps. The app shown only stops that app from being asked again."
-                )
-                .font(.caption).foregroundColor(.secondary)
-            }
-        }
-
-        private func add() {
-            let text = newTarget.trimmingCharacters(in: .whitespaces)
-            let target: RuleTarget
-            if let c = CIDR(text) {
-                target = .network(c)
-            } else if let d = Domain.normalize(text) {
-                target = .domain(d)
-            } else {
-                client.lastError = "Not a valid domain, IP address or CIDR: \(text)"
-                return
-            }
-            client.send(.addRule(Rule(action: newAction, target: target)))
-            newTarget = ""
         }
     }
 
