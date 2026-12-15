@@ -1,0 +1,214 @@
+import Foundation
+
+/// The app that opened a socket. `identity` is the code-signing identifier
+/// if the binary is signed, otherwise its path.
+public struct AppInfo: Hashable, Codable, Sendable {
+    public var identity: String
+    public var displayName: String
+    public var path: String
+    public var teamID: String?
+    public var signed: Bool
+    public var pid: Int32
+
+    public init(identity: String, displayName: String, path: String, teamID: String?, signed: Bool, pid: Int32) {
+        self.identity = identity
+        self.displayName = displayName
+        self.path = path
+        self.teamID = teamID
+        self.signed = signed
+        self.pid = pid
+    }
+
+    /// Keeps printable characters only, drops text-direction overrides and
+    /// truncates to `limit`. Programs choose their own names, and these
+    /// names appear in prompts.
+    public static func cleanName(_ s: String, limit: Int = 32) -> String {
+        let printable = s.unicodeScalars.filter {
+            $0.value >= 0x20 && !(0x7f...0x9f).contains($0.value)
+                && !(0x200e...0x200f).contains($0.value) && !(0x202a...0x202e).contains($0.value)
+                && !(0x2066...0x2069).contains($0.value)
+        }
+        return String(String.UnicodeScalarView(printable.prefix(max(0, limit))))
+    }
+}
+
+public enum FlowState: String, Codable, Sendable {
+    case connecting, established, closed, other
+}
+
+public enum VerdictReason: Hashable, Codable, Sendable {
+    case loopback
+    case essential
+    case allowRule(UUID)
+    case temporaryAllow
+    case blockRule(UUID)
+    case country(String)
+    case feed(String)
+    case vpnPreset
+    case vpnInterface
+    case panic
+    case defaultAllow
+    case defaultBlock
+
+    public var label: String {
+        switch self {
+        case .loopback: return "Loopback"
+        case .essential: return "Essential network service"
+        case .allowRule: return "Allowed by rule"
+        case .temporaryAllow: return "Allowed once"
+        case .blockRule: return "Blocked by rule"
+        case .country(let c): return "Blocked country \(c)"
+        case .feed(let f): return "Threat feed: \(f)"
+        case .vpnPreset: return "VPN preset"
+        case .vpnInterface: return "VPN interface"
+        case .panic: return "Panic mode (allow all)"
+        case .defaultAllow: return "No rule (fail-open)"
+        case .defaultBlock: return "No rule (fail-closed)"
+        }
+    }
+}
+
+public struct Verdict: Hashable, Codable, Sendable {
+    public var allowed: Bool
+    public var reason: VerdictReason
+
+    public init(allowed: Bool, reason: VerdictReason) {
+        self.allowed = allowed
+        self.reason = reason
+    }
+}
+
+public struct FlowEvent: Hashable, Codable, Identifiable, Sendable {
+    public var id: UInt64
+    public var time: Date
+    public var app: AppInfo
+    public var proto: TransportProtocol
+    public var localPort: UInt16
+    public var remote: IPAddress
+    public var remotePort: UInt16
+    public var hostname: String?
+    public var country: String?
+    public var state: FlowState
+    public var bytesIn: UInt64
+    public var bytesOut: UInt64
+    public var verdict: Verdict
+
+    public init(
+        id: UInt64, time: Date, app: AppInfo, proto: TransportProtocol, localPort: UInt16,
+        remote: IPAddress, remotePort: UInt16, hostname: String?, country: String?,
+        state: FlowState, bytesIn: UInt64, bytesOut: UInt64, verdict: Verdict
+    ) {
+        self.id = id
+        self.time = time
+        self.app = app
+        self.proto = proto
+        self.localPort = localPort
+        self.remote = remote
+        self.remotePort = remotePort
+        self.hostname = hostname
+        self.country = country
+        self.state = state
+        self.bytesIn = bytesIn
+        self.bytesOut = bytesOut
+        self.verdict = verdict
+    }
+}
+
+extension FlowEvent {
+    /// Keeps only the latest report of each flow, in the order they were last reported.
+    public static func latestPerFlow(_ events: [FlowEvent]) -> [FlowEvent] {
+        var seen = Set<UInt64>()
+        var out = [FlowEvent]()
+        for e in events.reversed() where seen.insert(e.id).inserted { out.append(e) }
+        return out.reversed()
+    }
+
+    /// Merges new reports into a newest-first list. Known flows are updated
+    /// in place and new ones go on top.
+    public static func merge(_ current: [FlowEvent], _ batch: [FlowEvent], limit: Int) -> [FlowEvent] {
+        var index = [UInt64: Int]()
+        for (i, f) in current.enumerated() { index[f.id] = i }
+        var updated = current
+        var fresh = [FlowEvent]()
+        var freshIndex = [UInt64: Int]()
+        for f in batch {
+            if let i = index[f.id] {
+                updated[i] = f
+            } else if let j = freshIndex[f.id] {
+                fresh[j] = f
+            } else {
+                freshIndex[f.id] = fresh.count
+                fresh.append(f)
+            }
+        }
+        return Array((fresh.reversed() + updated).prefix(max(0, limit)))
+    }
+}
+
+public enum PromptScope: String, Codable, CaseIterable, Sendable {
+    /// The hostname and its subdomains.
+    case host
+    /// The registrable domain, such as example.co.uk.
+    case domain
+    /// The IP address only.
+    case ip
+    /// The destination's whole country (block only).
+    case country
+}
+
+public enum PromptDecision: Hashable, Codable, Sendable {
+    /// Allow for this process until it exits.
+    case allowOnce
+    case allowAlways(PromptScope)
+    case block(PromptScope)
+}
+
+public struct PromptRequest: Hashable, Codable, Identifiable, Sendable {
+    public var id: UUID
+    public var created: Date
+    public var app: AppInfo
+    public var remote: IPAddress
+    public var remotePort: UInt16
+    public var proto: TransportProtocol
+    public var hostname: String?
+    public var country: String?
+    /// True if the connection is being held (fail-closed mode).
+    public var held: Bool
+
+    public init(
+        id: UUID = UUID(), created: Date = Date(), app: AppInfo, remote: IPAddress, remotePort: UInt16,
+        proto: TransportProtocol, hostname: String?, country: String?, held: Bool
+    ) {
+        self.id = id
+        self.created = created
+        self.app = app
+        self.remote = remote
+        self.remotePort = remotePort
+        self.proto = proto
+        self.hostname = hostname
+        self.country = country
+        self.held = held
+    }
+
+    /// One prompt per app and destination domain (or IP).
+    public var coalescingKey: String {
+        let dest = hostname.map(Domain.registrable) ?? remote.description
+        return app.identity + "|" + dest
+    }
+
+    /// The rule target that a decision with `scope` creates.
+    public func target(for scope: PromptScope) -> RuleTarget? {
+        switch scope {
+        case .host:
+            if let h = hostname { return .domain(h) }
+            return .network(CIDR(host: remote.unmapped))
+        case .domain:
+            if let h = hostname { return .domain(Domain.registrable(h)) }
+            return .network(CIDR(host: remote.unmapped))
+        case .ip:
+            return .network(CIDR(host: remote.unmapped))
+        case .country:
+            return nil
+        }
+    }
+}

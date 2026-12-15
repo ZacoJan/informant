@@ -1,0 +1,198 @@
+#if os(macOS)
+    import AppKit
+    import Foundation
+    import InformantCore
+    import Security
+
+    /// `Informant --cli <command>`: a command-line client for informantd. It
+    /// passes the same checks as the app. Protected changes need sudo.
+    ///
+    ///   status                                 daemon status as JSON
+    ///   snapshot [flows]                       full snapshot as JSON
+    ///   request '<DaemonRequest JSON>'         send one request, print the response
+    ///   answer-prompt <match> '<decision>' [s] wait up to s seconds for a prompt whose host
+    ///                                          contains, or IP equals, one of the comma-separated
+    ///                                          <match> values, then answer it
+    ///   render <dir>                           draw every screen to PNG files (no daemon needed)
+    ///
+    /// Diagnostics, for testing how the daemon handles bad input:
+    ///   request-raw <text> | request-raw-size <n>   send arbitrary bytes as a request
+    ///   request-forged-auth '<DaemonRequest JSON>'   send with a random authorization blob
+    enum CLI {
+        static func main(_ args: [String]) -> Int32 {
+            guard let cmd = args.first else { return usage() }
+            switch cmd {
+            case "render":
+                guard args.count == 2 else { return usage() }
+                return Renderer.renderAll(to: args[1])
+            case "status", "snapshot":
+                let limit = args.count > 1 ? Int(args[1]) ?? 0 : 0
+                guard let resp = Connection().send(.snapshot(flowLimit: limit)) else {
+                    return fail("no reply from informantd")
+                }
+                guard case .snapshot(let s) = resp else { return print(resp) }
+                return cmd == "status" ? printJSON(s.status) : printJSON(s)
+            case "request":
+                guard args.count == 2, let req = try? IPC.decode(DaemonRequest.self, from: Data(args[1].utf8)) else {
+                    return fail("request must be a JSON-encoded DaemonRequest")
+                }
+                guard let resp = Connection().send(req) else { return fail("no reply from informantd") }
+                return print(resp)
+            case "request-raw", "request-raw-size":
+                guard args.count == 2 else { return usage() }
+                let bytes =
+                    cmd == "request-raw"
+                    ? Data(args[1].utf8) : Data(repeating: 0x41, count: min(Int(args[1]) ?? 0, 64 << 20))
+                guard let resp = Connection().sendRaw(bytes, authorization: nil) else {
+                    return fail("no reply from informantd")
+                }
+                return print(resp)
+            case "request-forged-auth":
+                guard args.count == 2, let req = try? IPC.decode(DaemonRequest.self, from: Data(args[1].utf8)),
+                    let data = try? IPC.encode(req)
+                else { return usage() }
+                var blob = Data(count: 32)
+                for i in blob.indices { blob[i] = .random(in: 0...255) }
+                guard let resp = Connection().sendRaw(data, authorization: blob) else {
+                    return fail("no reply from informantd")
+                }
+                return print(resp)
+            case "answer-prompt":
+                guard args.count >= 3, let decision = try? IPC.decode(PromptDecision.self, from: Data(args[2].utf8))
+                else {
+                    return fail("usage: answer-prompt <match> '<PromptDecision JSON>' [seconds]")
+                }
+                let timeout = args.count > 3 ? Double(args[3]) ?? 30 : 30
+                return answerPrompt(matching: args[1], decision: decision, timeout: timeout)
+            default:
+                return usage()
+            }
+        }
+
+        private static func answerPrompt(matching match: String, decision: PromptDecision, timeout: TimeInterval)
+            -> Int32
+        {
+            let conn = Connection()
+            let found = DispatchSemaphore(value: 0)
+            var prompt: PromptRequest?
+            let lock = NSLock()
+            let needles = match.split(separator: ",").map(String.init).filter { !$0.isEmpty }
+            func consider(_ p: PromptRequest) {
+                guard needles.contains(where: { (p.hostname ?? "").contains($0) || p.remote.description == $0 }) else {
+                    return
+                }
+                lock.lock()
+                defer { lock.unlock() }
+                if prompt == nil {
+                    prompt = p
+                    found.signal()
+                }
+            }
+            conn.onEvent = { e in if case .prompt(let p) = e { consider(p) } }
+            let deadline = Date().addingTimeInterval(timeout)
+            // Also poll the pending list, in case an event was missed.
+            while Date() < deadline {
+                if case .snapshot(let s)? = conn.send(.snapshot(flowLimit: 0)) { s.prompts.forEach(consider) }
+                if found.wait(timeout: .now() + 1) == .success { break }
+            }
+            guard let p = prompt else { return fail("no matching prompt within \(Int(timeout)) s") }
+            printJSON(p)
+            guard let resp = conn.send(.answerPrompt(id: p.id, decision: decision)) else { return fail("no reply") }
+            return print(resp)
+        }
+
+        @discardableResult
+        private static func printJSON<T: Encodable>(_ v: T) -> Int32 {
+            let e = JSONEncoder()
+            e.outputFormatting = [.prettyPrinted, .sortedKeys]
+            e.dateEncodingStrategy = .iso8601
+            guard let d = try? e.encode(v) else { return fail("encoding failed") }
+            FileHandle.standardOutput.write(d + Data("\n".utf8))
+            return 0
+        }
+
+        private static func print(_ r: DaemonResponse) -> Int32 {
+            switch r {
+            case .ok:
+                Swift.print("ok")
+                return 0
+            case .error(let msg):
+                Swift.print("error: \(msg)")
+                return 1
+            case .snapshot(let s):
+                return printJSON(s)
+            }
+        }
+
+        private static func fail(_ msg: String) -> Int32 {
+            FileHandle.standardError.write(Data("Informant: \(msg)\n".utf8))
+            return 1
+        }
+
+        private static func usage() -> Int32 {
+            fail(
+                "usage: Informant --cli status | snapshot [n] | request <json> | answer-prompt <match> <json> [s] | render <dir>"
+            )
+        }
+
+        /// Synchronous XPC connection to the daemon.
+        final class Connection: NSObject, ClientXPCProtocol {
+            private let conn = NSXPCConnection(machServiceName: IPC.machServiceName, options: .privileged)
+            var onEvent: ((DaemonEvent) -> Void)?
+
+            override init() {
+                super.init()
+                conn.remoteObjectInterface = NSXPCInterface(with: DaemonXPCProtocol.self)
+                conn.exportedInterface = NSXPCInterface(with: ClientXPCProtocol.self)
+                conn.exportedObject = self
+                conn.resume()
+            }
+
+            func event(_ data: Data) {
+                if let e = try? IPC.decode(DaemonEvent.self, from: data) { onEvent?(e) }
+            }
+
+            func send(_ req: DaemonRequest, timeout: TimeInterval = 20) -> DaemonResponse? {
+                guard let data = try? IPC.encode(req) else { return nil }
+                return sendRaw(
+                    data, authorization: req.requiresAuthorization ? Self.preauthorized() : nil, timeout: timeout)
+            }
+
+            func sendRaw(_ data: Data, authorization: Data?, timeout: TimeInterval = 20) -> DaemonResponse? {
+                let done = DispatchSemaphore(value: 0)
+                var result: DaemonResponse?
+                let proxy =
+                    conn.remoteObjectProxyWithErrorHandler { err in
+                        result = .error("XPC: \(err.localizedDescription)")
+                        done.signal()
+                    } as? DaemonXPCProtocol
+                proxy?.request(data, authorization: authorization) { reply in
+                    result = (try? IPC.decode(DaemonResponse.self, from: reply)) ?? .error("bad reply")
+                    done.signal()
+                }
+                return done.wait(timeout: .now() + timeout) == .success ? result : nil
+            }
+
+            /// Authorization without a prompt. Works only if the right is
+            /// already cached; otherwise the daemon refuses the request.
+            private static func preauthorized() -> Data? {
+                var auth: AuthorizationRef?
+                guard AuthorizationCreate(nil, nil, [], &auth) == errAuthorizationSuccess, let a = auth else {
+                    return nil
+                }
+                defer { AuthorizationFree(a, []) }
+                let ok = IPC.authorizationRight.withCString { name -> Bool in
+                    var item = AuthorizationItem(name: name, valueLength: 0, value: nil, flags: 0)
+                    return withUnsafeMutablePointer(to: &item) { ptr -> Bool in
+                        var rights = AuthorizationRights(count: 1, items: ptr)
+                        return AuthorizationCopyRights(a, &rights, nil, [.extendRights], nil) == errAuthorizationSuccess
+                    }
+                }
+                guard ok else { return nil }
+                var ext = AuthorizationExternalForm()
+                guard AuthorizationMakeExternalForm(a, &ext) == errAuthorizationSuccess else { return nil }
+                return withUnsafeBytes(of: &ext) { Data($0) }
+            }
+        }
+    }
+#endif

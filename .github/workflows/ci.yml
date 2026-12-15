@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    name: Formatting
+    runs-on: ubuntu-latest
+    container: swift:6.0
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Check formatting (swift-format, clang-format)
+        run: |
+          apt-get update -qq && apt-get install -y -qq clang-format >/dev/null
+          cp -r . /tmp/before
+          swift format format --in-place --recursive Package.swift Sources Tests scripts/ui-click.swift
+          clang-format -i Sources/CInformant/*.c Sources/CInformant/include/*.h
+          diff -ru /tmp/before . -x .git > /tmp/format.patch || true
+          if [ -s /tmp/format.patch ]; then
+            cat /tmp/format.patch
+            echo "::error::Code is not formatted. Apply the patch above (swift format / clang-format)."
+            exit 1
+          fi
+
+  linux-core:
+    name: Core tests (Linux)
+    runs-on: ubuntu-latest
+    container: swift:5.10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - run: swift build
+      - name: Tests with coverage
+        run: swift test --enable-code-coverage
+      - name: Coverage report (platform-neutral targets)
+        run: |
+          prof="$(swift test --show-codecov-path | sed 's/\.json$/.profdata/')"
+          prof="$(dirname "$prof")/default.profdata"
+          llvm-cov report .build/debug/InformantPackageTests.xctest -instr-profile "$prof" \
+            -ignore-filename-regex='(Tests|\.build|checkouts)/' | tee coverage.txt
+          echo "Uncovered lines:"
+          llvm-cov export .build/debug/InformantPackageTests.xctest -instr-profile "$prof" -format=lcov \
+            -ignore-filename-regex='(Tests|\.build|checkouts)/' > coverage.lcov
+          command -v python3 >/dev/null || (apt-get update -qq && apt-get install -y -qq python3 >/dev/null)
+          python3 scripts/uncovered.py coverage.lcov
+
+  macos:
+    name: Build, test and install (macOS arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Unit tests
+        run: swift test
+      - name: Bundle (instrumented for coverage)
+        run: INFORMANT_COVERAGE=1 INFORMANT_RELEASE_URL=http://127.0.0.1:8765 scripts/bundle.sh
+      - name: Install with the one-command installer
+        run: |
+          mkdir -m 1777 /tmp/informant-prof
+          # Coverage output for the app, which launchd starts.
+          launchctl setenv LLVM_PROFILE_FILE "/tmp/informant-prof/app-%c%p.profraw"
+          # Serve the release files locally, the way GitHub does.
+          (cd dist && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 1
+          say() { printf '\n== %s\n' "$*"; }
+          say "a tampered archive is refused and nothing is installed"
+          cp dist/informant-*-arm64.tar.gz /tmp/good.tar.gz
+          echo junk >> dist/informant-*-arm64.tar.gz
+          if curl -fsSL http://127.0.0.1:8765/install.sh | bash; then echo "tampered archive installed"; exit 1; fi
+          [ -z "$(ls -d "${TMPDIR:-/tmp}"/tmp.* 2>/dev/null | xargs -I{} find {} -name 'informant-*' 2>/dev/null)" ] || { echo "download left behind"; exit 1; }
+          [ ! -e /Applications/Informant.app ] || { echo "files installed despite checksum failure"; exit 1; }
+          cp /tmp/good.tar.gz dist/informant-*-arm64.tar.gz
+          say "plain http to anything but localhost is refused"
+          sed 's|http://127.0.0.1:8765|http://example.com|' dist/install.sh > /tmp/insecure.sh
+          if bash /tmp/insecure.sh; then echo "insecure URL accepted"; exit 1; fi
+          say "install"
+          curl -fsSL http://127.0.0.1:8765/install.sh | bash
+          say "running it again upgrades in place and keeps settings"
+          cli="/Applications/Informant.app/Contents/MacOS/Informant --cli"
+          for _ in $(seq 20); do sudo $cli status >/dev/null 2>&1 && break; sleep 1; done
+          sudo $cli request '{"addRule":{"_0":{"id":"11111111-2222-3333-4444-5555555555AA","action":"block","target":{"network":{"_0":"192.0.2.0/24"}},"created":0}}}'
+          curl -fsSL http://127.0.0.1:8765/install.sh | bash
+          for _ in $(seq 20); do sudo $cli status >/dev/null 2>&1 && break; sleep 1; done
+          sudo $cli snapshot | grep -q 11111111-2222-3333-4444-5555555555AA || { echo "upgrade lost the rules"; exit 1; }
+          sudo $cli request '{"removeRule":{"_0":"11111111-2222-3333-4444-5555555555AA"}}'
+      - name: Daemon, pf anchor and helpers are up
+        run: scripts/ci-check.sh running
+      - name: XPC peer validation and admin authorisation
+        run: scripts/ci-check.sh xpc
+      - name: Monitor sees app, hostname and country
+        run: scripts/ci-check.sh monitor
+      - name: Domain rule
+        run: scripts/ci-check.sh domain
+      - name: Ask mode prompts
+        run: scripts/ci-check.sh ask
+      - name: Block, panic, unblock
+        run: scripts/ci-check.sh block
+      - name: Country blocklist
+        run: scripts/ci-check.sh country
+      - name: Threat feeds
+        run: scripts/ci-check.sh feeds
+      - name: Fail-closed, auto-revert, recovery
+        run: scripts/ci-check.sh failclosed
+      - name: pf self-repair
+        run: scripts/ci-check.sh selfheal
+      - name: Foreign main ruleset left alone
+        run: scripts/ci-check.sh foreign-ruleset
+      - name: Helper restarts and sandbox
+        run: scripts/ci-check.sh helpers
+      - name: More prompt decisions and expiry
+        run: scripts/ci-check.sh decisions
+      - name: Held connection in fail-closed
+        run: scripts/ci-check.sh held
+      - name: Domain rule beats the first connection
+        run: scripts/ci-check.sh dnsrace
+      - name: Unconfirmed fail-closed across a restart
+        run: scripts/ci-check.sh restart-unconfirmed
+      - name: Corrupt config
+        run: scripts/ci-check.sh config
+      - name: Feed errors and private feed URLs
+        run: scripts/ci-check.sh feed-errors
+      - name: Tampered helper
+        run: scripts/ci-check.sh tamper
+      - name: Pin and hostile requests
+        run: scripts/ci-check.sh pin
+      - name: libproc fallback monitor
+        run: scripts/ci-check.sh libproc
+      - name: Empty main ruleset
+        run: scripts/ci-check.sh empty-ruleset
+      - name: Unprivileged start refused
+        run: scripts/ci-check.sh nonroot
+      - name: Clean shutdown
+        run: scripts/ci-check.sh shutdown
+      - name: Render the UI
+        if: always()
+        run: scripts/ci-check.sh gui
+      - name: Drive the real UI
+        if: always()
+        run: scripts/ci-check.sh gui-interact
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: screenshots
+          path: /tmp/informant-shots
+          if-no-files-found: warn
+      - name: Uninstall restores networking
+        if: always()
+        run: scripts/ci-check.sh uninstall
+      - name: Line coverage of the end-to-end run (daemon, app/CLI)
+        if: always()
+        run: |
+          stage="$(ls -d dist/informant-*-arm64 | tail -1)"
+          ls /tmp/informant-prof | sed -E 's/-[^-]*\.profraw$//' | sort | uniq -c
+          sudo chmod -R a+r /tmp/informant-prof
+          xcrun llvm-profdata merge -o e2e.profdata /tmp/informant-prof/*.profraw
+          xcrun llvm-cov report "$stage/bin/informantd" -object "$stage/Informant.app/Contents/MacOS/Informant" \
+            -instr-profile e2e.profdata -ignore-filename-regex='(Tests|\.build)/'
+          xcrun llvm-cov export "$stage/bin/informantd" -object "$stage/Informant.app/Contents/MacOS/Informant" \
+            -instr-profile e2e.profdata -format=lcov -ignore-filename-regex='(Tests|\.build)/' > e2e.lcov
+          python3 scripts/uncovered.py e2e.lcov > e2e-uncovered.txt || true
+          grep -E "^(informantd|Informant|CInformant)/" e2e-uncovered.txt || true
+      - name: Daemon log
+        if: always()
+        run: |
+          sudo cat /Library/Logs/informantd.log 2>/dev/null || true
+          log show --last 10m --predicate 'subsystem == "com.informant.daemon"' --info 2>/dev/null | tail -50 || true

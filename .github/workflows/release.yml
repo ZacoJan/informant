@@ -1,0 +1,36 @@
+name: Release
+
+# Push a tag matching the app version (e.g. v0.1.0) to publish a release with:
+#   informant-<version>-arm64.tar.gz (+ .sha256)   the app, daemon and helpers
+#   install.sh                                     one-command installer for that archive
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Tag matches the app version
+        run: |
+          v="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)"
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "tag $GITHUB_REF_NAME does not match version $v"; exit 1; }
+      - run: swift test
+      - run: scripts/bundle.sh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 dist/install.sh \
+            --title "Informant $GITHUB_REF_NAME" \
+            --notes "Apple Silicon, macOS 11 or later. Install or upgrade with one command in Terminal:
+
+          \`\`\`
+          curl -fsSL https://github.com/ZacoJan/informant/releases/latest/download/install.sh | bash
+          \`\`\`
+
+          The installer checks the archive against the SHA-256 built into it before installing anything."

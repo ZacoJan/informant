@@ -1,0 +1,67 @@
+# Security
+
+Informant runs a root daemon on your Mac, so its design aims to keep that
+daemon small and to put untrusted input somewhere else.
+
+## Reporting a vulnerability
+Please open a private security advisory on this repository (Security → Report a
+vulnerability) instead of a public issue.
+
+## Threat model
+
+**In scope**
+- Unprivileged local processes trying to control or abuse the daemon.
+- Malicious network data: DNS responses, threat-feed contents, and the feed servers themselves.
+- Feeds that would block essential addresses (for example, bogon lists that include your LAN).
+- Locking yourself out of the network.
+
+**Out of scope**
+- Malware that already has root. It can unload any firewall.
+- Per-app enforcement. macOS only allows that through the Network Extension entitlement, which needs a paid Developer ID (see README).
+
+## Controls
+
+| Risk | Mitigation |
+|---|---|
+| Rogue process talking to the root daemon | XPC peers must match the **cdhash** of the installed app, which the installer pins in a root-owned file. They must also run from `/Applications/Informant.app` (root-owned) with the hardened runtime. On macOS 13+, `setCodeSigningRequirement` enforces this as well. |
+| Weakening protection (removing rules, adding allows, changing settings, panic) | Also requires an Authorization Services right (`com.informant.daemon.modify`): an admin password or Touch ID prompt, cached for 5 minutes. |
+| Parsing hostile DNS packets as root | The root daemon never parses packets. It opens BPF devices, installs a kernel filter (UDP to or from port 53 only), and hands them to `informant-dns`. That helper drops to `nobody` (verified to be irreversible) and enters a deny-by-default sandbox before reading a single byte. Its output is re-validated by the daemon. |
+| Forged DNS answers (fake names in prompts, addresses smuggled into domain rules) | A reply is used only if it matches an outstanding query this Mac sent: same server, client address and port, transaction id and question, within 15 s, once. Only A/AAAA records on the CNAME chain from the question count. Labels containing dots are rejected. An off-path attacker spraying UDP from port 53 gets nothing in. |
+| Stopping helpers | Helpers start with default signal handlers and an empty signal mask (the daemon itself ignores SIGTERM and handles it through dispatch). Stopping one sends SIGTERM, then SIGKILL after one second, so the daemon can never hang waiting for a child. |
+| Hostile or compromised feed servers | `informant-feeds` runs as `nobody` in a sandbox that allows outbound TCP 443 only and no file writes. It accepts HTTPS only (including redirects), with a 5 MB cap and timeouts. Every entry is parsed strictly. Reserved, private and multicast ranges are dropped, as are IPv4 prefixes broader than /8 and IPv6 prefixes broader than /16. Updates that grow more than 5×, are empty, or exceed 100k entries are refused, and the last good list is kept. The daemon repeats the parsing and the checks. |
+| Other software removing Informant's rules | Every 30 s the daemon checks that pf is enabled and its anchor is loaded, and restores either if needed (counted in the status as repairs). Rules and table contents load in one pfctl transaction, so fail-closed never runs with empty allow tables. If another program replaced the main pf ruleset (some VPN kill switches do), Informant leaves it alone and reports that blocking is unavailable rather than breaking that program. Blocking resumes by itself once the system ruleset is back. |
+| Hostile network settings | Local subnets count as "essential" (always passed), but the netmask comes from whoever runs the network. A public address therefore only gets a /20 (IPv4) or /56 (IPv6), so a hostile Wi-Fi cannot exempt a whole /8 from country or feed blocking. Custom feed URLs must be public HTTPS hosts (no localhost, `.local`, or private, link-local or metadata addresses). |
+| Blocking yourself out | Loopback, DHCP, ICMPv6, NTP, the gateway, DNS servers, local subnets (and optionally private ranges and VPN ports) are passed *before* any block rule. Fail-open is the default. Enabling fail-closed reverts automatically after 60 seconds unless you confirm it. A panic switch allows all traffic. Rebooting clears the kernel rules. `sudo pfctl -a com.apple/informant -F all` removes them instantly. |
+| pf rule injection | Rules are generated from typed values only: validated CIDRs, port numbers, and interface names matching `[a-z]+[0-9]+`. `pfctl` is started with `posix_spawn`, an argv array, a fixed environment, and `POSIX_SPAWN_CLOEXEC_DEFAULT`, never through a shell. |
+| Tampered helper binaries | The daemon only spawns helpers whose path, and every parent directory, is root-owned and not group- or world-writable. |
+| Corrupt config | Config files are root-owned with mode 0600 and written atomically. A corrupt file is set aside and the daemon starts with fail-open defaults. Every change is applied to a copy, validated and written before it becomes live, so a refused change leaves nothing half-applied. |
+| Requests without admin approval | Only these need no admin prompt: reading state, answering a prompt, and the two answers to "is your internet still working?". The daemon accepts those two answers only while that question is open (60 s). Feed refreshes are rate-limited to one a minute. A root caller (the pinned app run with `sudo`) needs no prompt, because root could edit the config file anyway. |
+| Accidental or scripted prompt answers | Prompt buttons arm one second after the prompt appears, so a click or keystroke meant for something else cannot answer it. |
+| Apps disguising themselves in prompts | App names come from the code signature (team id or Apple anchor) where possible. Process and bundle names are stripped of control and bidirectional-override characters and truncated, so a program cannot make its name read as something else. Hostnames are shown exactly as resolved (punycode stays `xn--…`), so look-alike Unicode domains are visible as such. |
+| Resource exhaustion | pf table entries are capped at 180 000 in total, below the kernel's limit. Threat feeds are trimmed first, then countries; your own rules are never trimmed. GeoIP decoding has a work budget, and the DNS cache, flow table, prompt queue and event buffers are all bounded. |
+| Supply chain | No third-party code dependencies. CI actions are pinned by commit SHA. Releases ship SHA-256 checksums, and `install.sh --sha256` verifies them. |
+| Privacy | Connection history stays in your own Library folder and is pruned after 7 days. Informant makes no network requests except threat feeds you enable. |
+
+## Known limitations
+- Without a Developer ID the app is ad-hoc signed. Gatekeeper does not vouch for
+  it; you trust this source and the checksum instead. Building from source is supported.
+- NetworkStatistics is a private framework. If a future macOS changes it, the
+  daemon automatically falls back to polling public libproc APIs. Polling every 2 s
+  can miss connections that last less than 2 s.
+- macOS cannot lock a BPF filter (there is no `BIOCLOCK`). Instead, the
+  `informant-dns` sandbox denies all ioctls, so the helper cannot change the
+  filter or attach a descriptor to another interface. CI checks this with the
+  helper's `--selftest`, which tries exactly that after sandboxing and must be
+  refused. Even without that, the helper has no privileges, no network access
+  and no file-write access.
+- DNS names come from passive capture, so names resolved over DoH/DoT are not
+  seen and those flows show only the IP.
+- **Domain rules in fail-open mode can let the very first request through.**
+  pf blocks addresses, and a domain's addresses are learned from the DNS answer
+  the app itself receives. The daemon adds a new address to pf with a single
+  `pfctl` call as soon as the answer is seen (a few milliseconds), and from then
+  on every packet to it is dropped, including the rest of that connection.
+  But a short HTTPS request to a nearby server can complete within that time.
+  CI measures this: later connections are always blocked, while the very first
+  one sometimes completes. For a guarantee, block by IP/CIDR or country, or use
+  fail-closed mode, where unknown addresses are blocked until allowed.
