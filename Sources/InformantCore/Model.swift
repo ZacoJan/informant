@@ -58,11 +58,14 @@ public enum RuleTarget: Hashable, Codable, CustomStringConvertible, Sendable {
     case network(CIDR)
     /// Matches the domain and all of its subdomains.
     case domain(String)
+    /// Every destination. Only valid for a single app.
+    case any
 
     public var description: String {
         switch self {
         case .network(let c): return c.prefix == c.family.bitWidth ? c.network.description : c.description
         case .domain(let d): return d
+        case .any: return "everything"
         }
     }
 }
@@ -71,9 +74,11 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
     public var id: UUID
     public var action: RuleAction
     public var target: RuleTarget
-    /// The app the rule was made for. Blocking applies to every app (pf cannot
-    /// see processes); this only stops prompts for this app.
+    /// The app the rule was made for. Unless `appOnly` is set, a block still
+    /// applies to every app, and this only stops prompts for this app.
     public var appIdentity: String?
+    /// The rule affects this app's connections and no others.
+    public var appOnly: Bool?
     /// The app's display name, for showing the rule.
     public var appName: String?
     public var created: Date
@@ -81,15 +86,26 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
 
     public init(
         id: UUID = UUID(), action: RuleAction, target: RuleTarget, appIdentity: String? = nil,
-        appName: String? = nil, created: Date = Date(), note: String? = nil
+        appName: String? = nil, appOnly: Bool = false, created: Date = Date(), note: String? = nil
     ) {
         self.id = id
         self.action = action
         self.target = target
         self.appIdentity = appIdentity
         self.appName = appName
+        self.appOnly = appOnly ? true : nil
         self.created = created
         self.note = note
+    }
+
+    public var isAppOnly: Bool { appOnly == true && appIdentity != nil }
+
+    /// System services the whole Mac needs: without them no app has DNS or an address.
+    public static let protectedApps: Set<String> = ["apple:com.apple.mDNSResponder", "apple:com.apple.configd"]
+
+    /// Same destination, same app and same reach: one of the two is redundant.
+    public func replaces(_ other: Rule) -> Bool {
+        target == other.target && appIdentity == other.appIdentity && isAppOnly == other.isAppOnly
     }
 
     public func validated() throws -> Rule {
@@ -102,10 +118,22 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
             if action == .block && SpecialRanges.isTooBroad(c) {
                 throw ValidationError("block range \(c) is too broad")
             }
+        case .any:
+            guard let app = appIdentity else { throw ValidationError("choose an app for a rule about everything") }
+            if action == .block && Rule.protectedApps.contains(app) {
+                throw ValidationError("macOS needs this service for every app's network access")
+            }
+            r.appOnly = true
         }
-        if let note = r.note, note.count > 200 { r.note = String(note.prefix(200)) }
+        if isAppOnly, action == .block, let app = appIdentity, Rule.protectedApps.contains(app) {
+            throw ValidationError("macOS needs this service for every app's network access")
+        }
+        r.note = r.note.map { AppInfo.cleanName($0, limit: 200) }
         if let app = r.appIdentity, app.utf8.count > 1024 { throw ValidationError("app identity too long") }
-        if r.appIdentity == nil { r.appName = nil }
+        if r.appIdentity == nil {
+            r.appName = nil
+            r.appOnly = nil
+        }
         r.appName = r.appName.map { AppInfo.cleanName($0, limit: 64) }
         return r
     }
@@ -117,6 +145,7 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
         case .domain(let d):
             guard let h = hostname else { return false }
             return Domain.matches(host: h, domain: d)
+        case .any: return true
         }
     }
 }
@@ -126,6 +155,16 @@ public struct FeedSource: Hashable, Codable, Identifiable, Sendable {
     public var name: String
     public var url: String
     public var info: String
+    /// Added from a file or pasted text. It has no URL and is never downloaded.
+    private var imported: Bool?
+    public var isImported: Bool { imported == true }
+
+    private var allows: Bool?
+    /// Opens its addresses for every app instead of blocking them.
+    public var isAllowList: Bool {
+        get { allows == true }
+        set { allows = newValue ? true : nil }
+    }
 
     public init(id: String, name: String, url: String, info: String) {
         self.id = id
@@ -134,26 +173,28 @@ public struct FeedSource: Hashable, Codable, Identifiable, Sendable {
         self.info = info
     }
 
+    public init(importedAs name: String, info: String) {
+        self.init(id: FeedSource.newID("import"), name: name, url: "", info: info)
+        imported = true
+    }
+
+    /// A fresh id, so a new list never picks up the saved entries of an old one.
+    public static func newID(_ prefix: String) -> String {
+        prefix + "-" + UUID().uuidString.lowercased().prefix(8)
+    }
+
     public func validated() throws -> FeedSource {
         guard !id.isEmpty, id.utf8.count <= 32,
             id.utf8.allSatisfy({ ($0 >= 0x61 && $0 <= 0x7a) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2d })
         else { throw ValidationError("feed id must be 1-32 chars of a-z, 0-9, -") }
-        guard url.utf8.count <= 512, let u = URL(string: url), u.scheme == "https",
-            let host = u.host?.lowercased(), !host.isEmpty, u.user == nil, u.password == nil
-        else { throw ValidationError("feed URL must be a plain https:// URL") }
-        // Feeds must be on the public internet, not this Mac or the local network.
-        let bare = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
-        if bare == "localhost" || bare.hasSuffix(".localhost") || bare.hasSuffix(".local")
-            || bare.hasSuffix(".internal")
-        {
-            throw ValidationError("feed URL must point to a public host")
-        }
-        if let ip = IPAddress(bare), SpecialRanges.reserved.contains(ip) {
-            throw ValidationError("feed URL must point to a public host")
-        }
         var f = self
-        f.name = String(name.prefix(64))
-        f.info = String(info.prefix(200))
+        f.name = AppInfo.cleanName(name, limit: 64)
+        f.info = AppInfo.cleanName(info, limit: 200)
+        if isImported {
+            f.url = ""
+            return f
+        }
+        _ = try ListSource.checkedURL(url)
         return f
     }
 }
@@ -161,17 +202,35 @@ public struct FeedSource: Hashable, Codable, Identifiable, Sendable {
 public struct Settings: Hashable, Codable, Sendable {
     public var mode: PromptMode = .ask
     public var enforcement: Enforcement = .failOpen
-    public var allowPrivateNetworks = true
-    public var vpnPresets: [VPNPreset] = VPNPreset.allCases
+    /// Exceptions are off until the user turns them on.
+    public var allowPrivateNetworks = false
+    public var vpnPresets: [VPNPreset] = []
     /// Fail-closed only: allow all traffic through VPN tunnels.
     public var allowVPNInterfaces = false
     public var blockedCountries: [String] = []
     public var enabledFeeds: [String] = []
     public var customFeeds: [FeedSource] = []
+    /// Optional, so that settings saved by older versions still load.
+    private var perAppApprovals: Bool?
+    /// An approval counts only for the app that asked. Otherwise approving a
+    /// destination opens it for every app.
+    public var approvalsPerApp: Bool {
+        get { perAppApprovals == true }
+        set { perAppApprovals = newValue ? true : nil }
+    }
+
+    /// Optional for the same reason.
+    private var blockedNetworks: [UInt32]?
+    /// Networks blocked by number (ASN), for every app.
+    public var blockedASNs: [UInt32] {
+        get { blockedNetworks ?? [] }
+        set { blockedNetworks = newValue.isEmpty ? nil : newValue }
+    }
 
     public init() {}
 
-    public static let maxCustomFeeds = 10
+    public static let maxCustomFeeds = 20
+    public static let maxBlockedASNs = 100
 
     public func validated() throws -> Settings {
         var s = self
@@ -195,8 +254,19 @@ public struct Settings: Hashable, Codable, Sendable {
         for id in s.enabledFeeds where !builtIn.contains(id) && !custom.contains(id) {
             throw ValidationError("unknown feed: \(id)")
         }
+        for n in blockedASNs where !ASN.isPublic(n) { throw ValidationError("AS\(n) is not a public network") }
+        s.blockedASNs = Set(blockedASNs).sorted()
+        guard s.blockedASNs.count <= Settings.maxBlockedASNs else { throw ValidationError("too many blocked networks") }
         s.vpnPresets = Array(Set(vpnPresets)).sorted { $0.rawValue < $1.rawValue }
         return s
+    }
+
+    /// Drops saved lists this version no longer accepts, so that one of them
+    /// cannot make the whole configuration invalid.
+    public mutating func dropInvalidLists() {
+        customFeeds.removeAll { (try? $0.validated()) == nil }
+        let known = Set(allFeeds.map(\.id))
+        enabledFeeds.removeAll { !known.contains($0) }
     }
 
     public var allFeeds: [FeedSource] { FeedCatalog.builtIn + customFeeds }
@@ -217,12 +287,26 @@ public struct Config: Codable, Equatable, Sendable {
     public init() {}
 
     /// True if a rule or the country blocklist already settles what happens to
-    /// this connection, so there is nothing to ask. Blocks settle it for every app.
+    /// this connection, so there is nothing to ask. Blocks settle it for every
+    /// app, unless they were made for one app only.
     public func settles(app: String, ip: IPAddress, hostname: String?, country: String?) -> Bool {
         if let c = country, settings.blockedCountries.contains(c) { return true }
-        return rules.contains {
-            ($0.action == .block || $0.appIdentity == nil || $0.appIdentity == app)
+        return effectiveRules.contains {
+            ($0.appIdentity == app || !$0.isAppOnly)
                 && $0.matches(ip: ip, hostname: hostname)
+        }
+    }
+
+    /// The rules as they apply now. With separate approvals, an allow rule made
+    /// for one app covers that app only. The saved rules stay as they are, so
+    /// turning the setting off shares them again.
+    public var effectiveRules: [Rule] {
+        guard settings.approvalsPerApp else { return rules }
+        return rules.map { r in
+            guard r.action == .allow, r.appIdentity != nil else { return r }
+            var r = r
+            r.appOnly = true
+            return r
         }
     }
 
@@ -232,7 +316,14 @@ public struct Config: Codable, Equatable, Sendable {
             throw ValidationError("this rule no longer exists")
         }
         rules[i] = rule
-        rules.removeAll { $0.id != rule.id && $0.target == rule.target && $0.appIdentity == rule.appIdentity }
+        rules.removeAll { $0.id != rule.id && rule.replaces($0) }
+    }
+
+    /// Adds a rule in place of any older one for the same thing.
+    public mutating func addRule(_ rule: Rule) throws {
+        rules.removeAll { rule.replaces($0) }
+        guard rules.count < Config.maxRules else { throw ValidationError("rule limit reached") }
+        rules.append(rule)
     }
 
     public func validated() throws -> Config {

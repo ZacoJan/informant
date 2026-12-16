@@ -22,7 +22,12 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(
             p.evaluate(ip: ip("1.1.1.1"), port: 443, proto: .tcp), Verdict(allowed: true, reason: .defaultAllow))
         XCTAssertEqual(p.evaluate(ip: ip("127.0.0.1"), port: 80, proto: .tcp).reason, .loopback)
-        XCTAssertEqual(p.evaluate(ip: ip("192.168.1.1"), port: 80, proto: .tcp).reason, .essential)
+        // Private networks are an exception only when the user turns them on.
+        XCTAssertEqual(p.evaluate(ip: ip("192.168.1.1"), port: 80, proto: .tcp).reason, .defaultAllow)
+        config.settings.allowPrivateNetworks = true
+        XCTAssertEqual(
+            PolicyInputs(config: config).build().evaluate(ip: ip("192.168.1.1"), port: 80, proto: .tcp).reason,
+            .essential)
         // Essentials win over country blocks.
         XCTAssertEqual(p.evaluate(ip: ip("77.88.8.8"), port: 53, proto: .udp).reason, .essential)
         XCTAssertEqual(

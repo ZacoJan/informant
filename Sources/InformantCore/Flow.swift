@@ -1,12 +1,13 @@
 import Foundation
 
-/// The app that opened a socket. `identity` is the code-signing identifier
-/// if the binary is signed, otherwise its path.
+/// The app that opened a socket. `identity` is the code-signing identifier if
+/// Apple or a developer known to Apple signed it, otherwise its path.
 public struct AppInfo: Hashable, Codable, Sendable {
     public var identity: String
     public var displayName: String
     public var path: String
     public var teamID: String?
+    /// Signed by Apple or with a certificate from Apple. False for ad-hoc signatures.
     public var signed: Bool
     public var pid: Int32
 
@@ -48,10 +49,16 @@ public enum VerdictReason: Hashable, Codable, Sendable {
     case loopback
     case essential
     case allowRule(UUID)
+    /// A rule for this app only.
+    case appRule(UUID)
     case temporaryAllow
     case blockRule(UUID)
     case country(String)
+    /// A network blocked by number.
+    case network(UInt32)
     case feed(String)
+    /// On one of the user's allow lists.
+    case allowList(String)
     case vpnPreset
     case vpnInterface
     case panic
@@ -65,8 +72,11 @@ public enum VerdictReason: Hashable, Codable, Sendable {
         case .allowRule: return "Allowed by rule"
         case .temporaryAllow: return "Allowed once"
         case .blockRule: return "Blocked by rule"
+        case .appRule: return "App rule"
         case .country(let c): return "Blocked country \(c)"
+        case .network(let n): return "Blocked network AS\(n)"
         case .feed(let f): return "Threat feed: \(f)"
+        case .allowList: return "On your allow list"
         case .vpnPreset: return "VPN preset"
         case .vpnInterface: return "VPN interface"
         case .panic: return "Panic mode (allow all)"
@@ -123,6 +133,9 @@ public struct FlowEvent: Hashable, Codable, Identifiable, Sendable {
 }
 
 extension FlowEvent {
+    /// The way most of the data went. A blocked connection only tried to get out.
+    public var mainDirection: TrafficDirection { verdict.allowed && bytesIn > bytesOut ? .inbound : .outbound }
+
     /// Keeps only the latest report of each flow, in the order they were last reported.
     public static func latestPerFlow(_ events: [FlowEvent]) -> [FlowEvent] {
         var seen = Set<UInt64>()
@@ -166,6 +179,8 @@ public enum PromptScope: String, Codable, CaseIterable, Sendable {
     case wide
     /// The destination's whole country (block only).
     case country
+    /// Everything this app connects to.
+    case everything
 
     /// Prefix length used by the network scopes.
     public func prefix(for family: IPAddress.Family) -> Int? {
@@ -182,6 +197,8 @@ public enum PromptDecision: Hashable, Codable, Sendable {
     case allowOnce
     case allowAlways(PromptScope)
     case block(PromptScope)
+    /// Block for the asking app only.
+    case blockForApp(PromptScope)
 }
 
 public struct PromptRequest: Hashable, Codable, Identifiable, Sendable {
@@ -233,6 +250,8 @@ public struct PromptRequest: Hashable, Codable, Identifiable, Sendable {
             return CIDR(address: ip, prefix: scope.prefix(for: ip.family)!).map { .network($0) }
         case .country:
             return nil
+        case .everything:
+            return .any
         }
     }
 }

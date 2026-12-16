@@ -168,6 +168,79 @@ domain)
     echo "ok: domain rule enforced through observed DNS answers"
     ;;
 
+apps)
+    app_rule() { # action target-json -> prints rule id
+        local id; id="$(uuidgen)"
+        request "{\"addRule\":{\"_0\":{\"id\":\"$id\",\"action\":\"$1\",\"target\":$2,\"appIdentity\":\"apple:com.apple.curl\",\"appName\":\"curl\",\"appOnly\":true,\"created\":0}}}" >/dev/null
+        echo "$id"
+    }
+    other_app() { nc -z -w 5 "$1" 443 2>/dev/null; }
+    app_rules() { sudo pfctl -a "$ANCHOR/apps" -s rules 2>/dev/null; }
+    say "deny everything for curl cuts a running download, and only curl"
+    curl -s --limit-rate 20k -o /dev/null -m 40 "https://speed.cloudflare.com/__down?bytes=5000000" &
+    cpid=$!
+    sleep 3
+    deny="$(app_rule block '{"any":{}}')"
+    cut_off() { app_rules | grep -q "block drop out quick.*port = 443"; }
+    wait_for 5 "a rule for curl's connection" cut_off
+    app_rules
+    sudo pfctl -a "$ANCHOR" -s rules | grep -q 'anchor "apps"' || die "app rules are not evaluated"
+    before="$(json '[f["bytesIn"] for f in s["flows"] if f.get("hostname")=="speed.cloudflare.com"][-1]' 4096)"
+    sleep 6
+    after="$(json '[f["bytesIn"] for f in s["flows"] if f.get("hostname")=="speed.cloudflare.com"][-1]' 4096)"
+    echo "received before: $before, 6 s later: $after"
+    [ "$after" -le $((before + 100000)) ] || die "curl still downloads"
+    kill "$cpid" 2>/dev/null || true
+    other_app "$TARGET" || die "another app is blocked too"
+    stopped=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do reachable example.com || stopped=$((stopped + 1)); done
+    echo "new curl connections stopped: $stopped of 10"
+    [ "$stopped" -ge 8 ] || die "too many short connections got through"
+    say "one allowed address still works"
+    allow="$(app_rule allow "{\"network\":{\"_0\":\"$TARGET/32\"}}")"
+    reachable "$TARGET" || die "allowed address unreachable"
+    if reachable 9.9.9.9; then die "curl reached an address that is not allowed"; fi
+    unrule "$allow"; unrule "$deny"
+    wait_for 10 "curl works again" reachable example.com
+    [ -z "$(app_rules | grep 'port = ')" ] || die "app rules left behind"
+    if cli request '{"addRule":{"_0":{"id":"11111111-2222-3333-4444-5555555555AB","action":"block","target":{"any":{}},"appIdentity":"apple:com.apple.mDNSResponder","created":0}}}'; then
+        die "the DNS service could be cut off"
+    fi
+    say "a program that signed itself is not called signed"
+    printf '%s\n' '#include <arpa/inet.h>' '#include <unistd.h>' \
+        'int main(int c, char **v) { struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(443)};' \
+        'inet_pton(AF_INET, v[1], &a.sin_addr); connect(socket(AF_INET, SOCK_STREAM, 0), (void *)&a, sizeof a); sleep(5); }' \
+        > /tmp/selfsigned.c
+    cc -o /tmp/selfsigned /tmp/selfsigned.c
+    codesign -f -s - --identifier com.apple.curl /tmp/selfsigned
+    /tmp/selfsigned "$TARGET" &
+    sleep 3
+    who="$(json '[(f["app"]["identity"], f["app"]["signed"]) for f in s["flows"] if f["app"]["displayName"]=="selfsigned"][-1]' 4096)"
+    echo "$who"
+    [[ "$who" == "('path:"*"/tmp/selfsigned', False)" ]] || die "a self-signed program passed as someone else"
+    echo "ok: rules for one app"
+    ;;
+
+statistics)
+    curl -s -o /dev/null -m 20 "https://speed.cloudflare.com/__down?bytes=3000000" || true
+    sleep 4
+    cli statistics 24 > /tmp/stats.json
+    python3 - <<'EOP'
+import json
+s = json.load(open("/tmp/stats.json"))
+curl = [r for r in s["apps"] if r["key"] == "apple:com.apple.curl"]
+assert curl and curl[0]["counter"]["c"] > 0, s["apps"]
+print("curl:", curl[0]["counter"], "| total:", s["total"])
+assert s["total"]["i"] > 2_000_000, "volume missing"
+assert any(len(r["key"]) == 2 and r["key"].isalpha() for r in s["countries"]), s["countries"]
+assert any("HTTPS" in r["key"] for r in s["kinds"]) and len(s["hourOfDay"]) == 24
+EOP
+    cli request '{"liveTraffic":{}}' > /tmp/live.json
+    python3 -c 'import json; t = json.load(open("/tmp/live.json")); assert any(v["bytesIn"] > 2_000_000 for v in t.values()), t'
+    request '{"clearStatistics":{}}' >/dev/null
+    echo "ok: statistics"
+    ;;
+
 country)
     host=ya.ru
     if ! reachable "$host"; then echo "skip: $host not reachable from this runner"; exit 0; fi
@@ -198,6 +271,22 @@ feeds)
     echo "$out" | grep -q "less than a minute" || die "forced refresh not rate-limited"
     settings '{"enabledFeeds":[]}'
     echo "ok: sandboxed feed download and loading"
+    out="$(sudo /Library/PrivilegedHelperTools/informant-feeds networks 24940)"
+    echo "$out" | head -3
+    echo "$out" | grep -q "^AS24940 HETZNER" || die "network lookup failed"
+    settings '{"blockedNetworks":[24940]}'
+    networks() { sudo pfctl -a "$ANCHOR" -t inf_networks -T show 2>/dev/null | grep -q "5.9.0.0/16"; }
+    wait_for 120 "network 24940 loaded into pf" networks
+    settings '{"blockedNetworks":[]}'
+    printf 'bad host 45.9.148[.]7\n' > /tmp/informant-list.txt
+    cli import /tmp/informant-list.txt "CI list"
+    imported() { sudo pfctl -a "$ANCHOR" -t inf_feeds -T show 2>/dev/null | grep -q "45.9.148.7"; }
+    wait_for 20 "imported list loaded into pf" imported
+    cli import-allow /tmp/informant-list.txt "CI allow list"
+    allowed() { sudo pfctl -a "$ANCHOR" -t inf_allowlists -T show 2>/dev/null | grep -q "45.9.148.7"; }
+    wait_for 20 "allow list loaded into pf" allowed
+    settings '{"enabledFeeds":[],"customFeeds":[]}'
+    echo "ok: networks by number and imported lists"
     ;;
 
 block)
@@ -504,7 +593,7 @@ pin)
     sudo mv /tmp/trusted-clients.bak "$SUPPORT/trusted-clients.json"
     wait_for 10 "client accepted again" cli status
     say "hostile requests"
-    for raw in 'not json' '{"setPanic":{"_0":"yes"}}' '{"addRule":{"_0":{"id":"x"}}}' '[]' ''; do
+    for raw in 'not json' '{"setPanic":{"_0":"yes"}}' '{"addRule":{"_0":{"id":"x"}}}' '[]' '' '{"a\q":{}}' '{"\ud800":{}}'; do
         out="$(cli request-raw "$raw" || true)"; echo "$raw -> $out"
         echo "$out" | grep -q "malformed request" || die "malformed request not refused: $raw"
     done
@@ -580,11 +669,20 @@ gui-interact)
     settings '{"mode":"ask"}'
     say "status menu"
     ui "click $MB" >/dev/null
+    sleep 4
+    screencapture -x "$SHOTS/screen-menu-map.png" || true
+    osascript -e 'tell application "System Events" to key code 53' # Escape
     sleep 1
+    right_click_icon() {
+        pos="$(ui "get position of $MB" | tr -d ' ')"
+        swift "$ROOT/scripts/ui-click.swift" right "$((${pos%,*} + 8))" "$((${pos#*,} + 8))"
+        sleep 2
+    }
+    right_click_icon
     ui "get name of every menu item of menu 1 of $MB" | tee /tmp/menu.txt
     screencapture -x "$SHOTS/screen-menu.png" || true
     osascript -e 'tell application "System Events" to key code 53' # Escape
-    grep -q "Panic: allow all traffic" /tmp/menu.txt || die "status menu incomplete"
+    grep "Panic: allow all traffic" /tmp/menu.txt | grep -q "Quit Informant" || die "status menu incomplete"
     say "answer a prompt by clicking Block"
     # Clear prompts left from earlier steps so the one on screen is ours.
     for pid in $(json '" ".join(p["id"] for p in s["prompts"])'); do
@@ -611,8 +709,8 @@ gui-interact)
     settings '{"enforcement":"failOpen"}'
     remove_rules $ids
     say "a protected change shows the admin prompt and nothing changes without it"
-    ui "click $MB" >/dev/null; sleep 1
-    ui "click menu item \"Silent (monitor only)\" of menu 1 of $MB" >/dev/null &
+    right_click_icon
+    ui "click menu item \"Don't ask (monitor only)\" of menu 1 of $MB" >/dev/null &
     sleep 4
     screencapture -x "$SHOTS/screen-auth.png" || true
     osascript -e 'tell application "System Events" to tell process "SecurityAgent" to click button "Cancel" of window 1' \

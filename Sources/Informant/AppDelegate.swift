@@ -5,7 +5,9 @@
     import SwiftUI
     import WorldMap
 
-    final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate,
+        NSWindowDelegate
+    {
         let client: DaemonClient
 
         init(client: DaemonClient = DaemonClient()) {
@@ -14,32 +16,37 @@
         }
 
         let geo = GeoNames()
+        private let prefs = Preferences(store: .standard)
         private var statusItem: NSStatusItem!
         private var window: NSWindow?
         private var promptPanel: NSPanel?
         let promptQueue = PromptQueue()
         private var promptCancellables = Set<AnyCancellable>()
         private var shownRevertDeadline: Date?
-        private var lastHourCounts: [String: (allowed: Int, blocked: Int)] = [:]
-        private lazy var menuHeader = MenuHeaderView(map: geo.map) { [weak self] in
-            self?.statusItem.menu?.cancelTracking()
-            self?.openWindow()
-        }
+        private var popover: NSPopover?
+        private var popoverSize: AnyCancellable?
+        private var popoverClosed = 0.0
         private var cancellables = Set<AnyCancellable>()
 
         func applicationDidFinishLaunching(_ notification: Notification) {
+            prefs.applyTheme()
             statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             statusItem.button?.title = "◉"
-            statusItem.button?.toolTip = "Informant"
-            let menu = NSMenu()
-            menu.delegate = self
-            statusItem.menu = menu
+            statusItem.button?.toolTip = "Informant: click for the map, right-click for options"
+            statusItem.button?.target = self
+            statusItem.button?.action = #selector(iconClicked)
+            statusItem.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
 
             client.onPrompt = { [weak self] p in self?.enqueuePrompt(p) }
             client.onPromptResolved = { [weak self] id in self?.promptResolved(id) }
             client.$status.receive(on: RunLoop.main).sink { [weak self] s in self?.statusChanged(s) }.store(
                 in: &cancellables)
-            client.$config.receive(on: RunLoop.main).sink { [weak self] c in self?.updateIcon(c) }.store(
+            client.$config.receive(on: RunLoop.main).sink { [weak self] c in
+                self?.updateIcon(c)
+                self?.promptQueue.approvalsPerApp = c.settings.approvalsPerApp
+            }.store(
+                in: &cancellables)
+            client.$connected.receive(on: RunLoop.main).sink { [weak self] c in if c { self?.welcome() } }.store(
                 in: &cancellables)
             client.connect()
             if CommandLine.arguments.contains("--show-window") { openWindow() }
@@ -47,29 +54,86 @@
 
         // MARK: Menu bar
 
-        func menuNeedsUpdate(_ menu: NSMenu) {
-            menu.removeAllItems()
-            let c = client.config
-            let header = NSMenuItem(
-                title: client.connected ? "Informant is running" : "Informant: daemon not connected",
-                action: nil, keyEquivalent: "")
-            header.view = menuHeader
-            menuHeader.update(client: client, counts: lastHourCounts)
-            menu.addItem(header)
-            client.history.countryCounts(hours: 1) { [weak self] counts in
-                guard let self = self else { return }
-                self.lastHourCounts = counts
-                self.menuHeader.update(client: self.client, counts: counts)
+        /// Left click: the map. Right click or Control-click: the options.
+        @objc private func iconClicked() {
+            let e = NSApp.currentEvent
+            let right = e?.type == .rightMouseDown || e?.modifierFlags.contains(.control) == true
+            if right { showIconMenu() } else { togglePopover() }
+        }
+
+        private func showIconMenu() {
+            closePopover()
+            let menu = optionsMenu()
+            menu.delegate = self
+            // While the icon has a menu, a click opens that. menuDidClose removes it.
+            statusItem.menu = menu
+            statusItem.button?.performClick(nil)
+        }
+
+        func menuDidClose(_ menu: NSMenu) { statusItem.menu = nil }
+
+        private func togglePopover() {
+            if popover != nil { return closePopover() }
+            // The click that closed the map must not open it again.
+            guard let button = statusItem.button, ProcessInfo.processInfo.systemUptime - popoverClosed > 0.3 else {
+                return
             }
-            menu.addItem(.separator())
+            let content = NSViewController()
+            content.view = NSHostingView(
+                rootView: MapPopover(
+                    client: client, prefs: prefs, geo: geo,
+                    openMap: { [weak self] in
+                        self?.prefs.tab = .map
+                        self?.openWindow()
+                    },
+                    showOptions: { [weak self] in
+                        self?.optionsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+                    }))
+            let p = NSPopover()
+            p.behavior = .transient
+            p.delegate = self
+            p.contentViewController = content
+            popover = p
+            // Also sets the first size.
+            popoverSize = prefs.$popoverConnections.sink { [weak p] on in
+                p?.contentSize = MapPopover.size(connections: on)
+            }
+            // Without this, a click elsewhere would not close it.
+            NSApp.activate(ignoringOtherApps: true)
+            p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            content.view.window?.makeKey()
+        }
+
+        private func closePopover() { popover?.close() }
+
+        /// Lets go of the map, so that nothing runs while it is closed.
+        func popoverDidClose(_ notification: Notification) {
+            popoverClosed = ProcessInfo.processInfo.systemUptime
+            popoverSize = nil
+            // Not while the popover is still closing.
+            let closed = popover
+            popover = nil
+            DispatchQueue.main.async { withExtendedLifetime(closed) {} }
+        }
+
+        /// The right-click menu, also behind "Options" on the map.
+        func optionsMenu() -> NSMenu {
+            let menu = NSMenu()
+            let c = client.config
             menu.addItem(item("Open Informant…", #selector(openWindow), key: "o"))
+            menu.addItem(item("Settings…", #selector(openSettings), key: ","))
             menu.addItem(.separator())
-            menu.addItem(item("Ask for new connections", #selector(setAsk), checked: c.settings.mode == .ask))
-            menu.addItem(item("Silent (monitor only)", #selector(setSilent), checked: c.settings.mode == .silent))
+            menu.addItem(item("Ask every time", #selector(setAsk), checked: c.settings.mode == .ask))
+            menu.addItem(item("Don't ask (monitor only)", #selector(setSilent), checked: c.settings.mode == .silent))
             menu.addItem(.separator())
             menu.addItem(
-                item("Fail-open (default)", #selector(setFailOpen), checked: c.settings.enforcement == .failOpen))
-            menu.addItem(item("Fail-closed…", #selector(setFailClosed), checked: c.settings.enforcement == .failClosed))
+                item(
+                    "Fail-open: block only what I block (default)", #selector(setFailOpen),
+                    checked: c.settings.enforcement == .failOpen))
+            menu.addItem(
+                item(
+                    "Fail-closed: block everything not allowed…", #selector(setFailClosed),
+                    checked: c.settings.enforcement == .failClosed))
             menu.addItem(.separator())
             menu.addItem(
                 item(
@@ -77,6 +141,7 @@
                     #selector(togglePanic)))
             menu.addItem(.separator())
             menu.addItem(item("Quit Informant (filtering continues)", #selector(quit), key: "q"))
+            return menu
         }
 
         private func item(_ title: String, _ sel: Selector, key: String = "", checked: Bool = false) -> NSMenuItem {
@@ -90,9 +155,15 @@
             statusItem?.button?.title = c.panic ? "◌" : (c.settings.enforcement == .failClosed ? "◆" : "◉")
         }
 
+        @objc private func openSettings() {
+            prefs.tab = .settings
+            openWindow()
+        }
+
         @objc func openWindow() {
+            closePopover()
             if window == nil {
-                let root = MainView(client: client, geo: geo)
+                let root = MainView(client: client, prefs: prefs, geo: geo)
                 let w = NSWindow(
                     contentRect: NSRect(x: 0, y: 0, width: 1000, height: 640),
                     styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
@@ -101,10 +172,27 @@
                 w.contentView = NSHostingView(rootView: root)
                 w.center()
                 w.setFrameAutosaveName("InformantMain")
+                w.delegate = self
                 window = w
             }
             NSApp.activate(ignoringOtherApps: true)
             window?.makeKeyAndOrderFront(nil)
+        }
+
+        /// Opens the window after the first install, so there is more to see
+        /// than a new icon. Skipped if Informant has been set up already.
+        private func welcome() {
+            guard prefs.isFirstRun(), client.config.rules.isEmpty else { return }
+            prefs.showWelcome = true
+            openWindow()
+        }
+
+        /// A closed window would go on updating out of sight, so let go of it.
+        func windowWillClose(_ notification: Notification) {
+            guard let w = window, notification.object as? NSWindow === w else { return }
+            window = nil
+            // Not while the window is still closing.
+            DispatchQueue.main.async { w.contentView = nil }
         }
 
         @objc private func setAsk() { client.update { $0.mode = .ask } }
@@ -112,6 +200,7 @@
         @objc private func setFailOpen() { client.update { $0.enforcement = .failOpen } }
 
         @objc private func setFailClosed() {
+            closePopover()
             let a = AppDelegate.failClosedAlert()
             NSApp.activate(ignoringOtherApps: true)
             if a.runModal() == .alertFirstButtonReturn { client.update { $0.enforcement = .failClosed } }
@@ -122,7 +211,7 @@
             a.messageText = "Switch to fail-closed?"
             a.informativeText = """
                 Every destination that is not allowed will be blocked by the kernel, even if Informant stops running. \
-                Your gateway, DNS servers, local network and selected VPN presets stay reachable.
+                Your router, DNS servers and local network stay reachable. If you use a VPN, first turn it on in Settings under Never block.
 
                 If you don't confirm within 60 seconds that your connection still works, Informant switches back automatically.
                 """

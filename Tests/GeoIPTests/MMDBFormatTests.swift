@@ -189,9 +189,6 @@ final class MMDBFormatTests: XCTestCase {
         let f: Float = 1.5
         let fv = try decode(ctrl(15, 4) + withUnsafeBytes(of: f.bitPattern.bigEndian) { Array($0) })
         XCTAssertEqual(fv, .float(f))
-        XCTAssertEqual(fv.doubleValue, 1.5)
-        XCTAssertEqual(MMDBReader.Value.double(2).doubleValue, 2)
-        XCTAssertNil(MMDBReader.Value.string("x").doubleValue)
         XCTAssertNil(MMDBReader.Value.uint(1).stringValue)
         XCTAssertNil(MMDBReader.Value.uint(1)["k"])
         XCTAssertEqual(try decode(ctrl(8, 4) + [0xff, 0xff, 0xff, 0xfe]), .int(-2))

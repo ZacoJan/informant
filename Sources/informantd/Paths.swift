@@ -5,8 +5,12 @@
         static let support = "/Library/Application Support/Informant"
         static let config = support + "/config.json"
         static let feeds = support + "/feeds"
+        /// Address ranges of the blocked networks. Not a valid feed id, so no list can use this name.
+        static let networks = feeds + "/_networks.txt"
         /// Table files that pf loads with the anchor rules.
         static let tables = support + "/tables"
+        /// Hourly traffic totals, one file per day.
+        static let statistics = support + "/statistics"
         static let geoIP = support + "/dbip-country-lite.mmdb"
         /// Code hashes of the app builds allowed to connect (written by the installer).
         static let trustedClients = support + "/trusted-clients.json"

@@ -21,6 +21,7 @@ jobs:
           [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "tag $GITHUB_REF_NAME does not match version $v"; exit 1; }
       - run: swift test
       - run: scripts/bundle.sh
+      - run: scripts/check-compat.sh dist/informant-*-arm64
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

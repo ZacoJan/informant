@@ -163,7 +163,7 @@
 
         func request(_ data: Data, authorization: Data?, reply: @escaping (Data) -> Void) {
             func respond(_ r: DaemonResponse) { reply((try? IPC.encode(r)) ?? Data()) }
-            guard let req = try? IPC.decode(DaemonRequest.self, from: data) else {
+            guard let req = try? IPC.decodeUntrusted(DaemonRequest.self, from: data) else {
                 respond(.error("malformed request"))
                 return
             }

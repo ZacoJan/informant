@@ -93,6 +93,21 @@ install -o root -g wheel -m 644 "$SRC/share/com.informant.app.plist" /Library/La
 echo "Starting daemon..."
 launchctl bootstrap system /Library/LaunchDaemons/com.informant.daemon.plist
 
+# Do not claim success until the daemon answers the installed app.
+STATUS=""
+deadline=$((SECONDS + 20))
+while [ "$SECONDS" -lt "$deadline" ]; do
+    STATUS="$(/Applications/Informant.app/Contents/MacOS/Informant --cli status 2>/dev/null </dev/null)" && break
+    STATUS=""
+    sleep 0.5
+done
+[ -n "$STATUS" ] || die "the files are in place, but the daemon does not answer. Nothing is blocked.
+  Log:    /Library/Logs/informantd.log
+  Remove: sudo \"$SUPPORT/uninstall.sh\""
+if [[ "$STATUS" == *'"pfError"'* ]]; then
+    echo "warning: monitoring works, but blocking is unavailable. Informant's window says why." >&2
+fi
+
 USER_ID="$(stat -f %u /dev/console)"
 if [ "$USER_ID" != 0 ]; then
     launchctl bootstrap "gui/$USER_ID" /Library/LaunchAgents/com.informant.app.plist 2>/dev/null \
@@ -102,7 +117,8 @@ fi
 cat <<EOF
 
 Informant is installed and running in fail-open mode (nothing is blocked
-until you decide). Look for the ◉ icon in the menu bar.
+until you decide). Look for the ◉ icon in the menu bar. The first time,
+Informant's window opens by itself.
 
 Recovery, if you ever need it:
   Remove all Informant rules now:

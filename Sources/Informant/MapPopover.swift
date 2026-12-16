@@ -1,0 +1,91 @@
+#if os(macOS)
+    import Combine
+    import InformantCore
+    import SwiftUI
+    import WorldMap
+
+    /// Opens from the menu-bar icon: the live map, with the connections beside
+    /// it when wanted. Clicking the map opens the window.
+    struct MapPopover: View {
+        @ObservedObject var client: DaemonClient
+        @ObservedObject var prefs: Preferences
+        let geo: GeoNames
+        let openMap: () -> Void
+        let showOptions: () -> Void
+        @ViewState private var counts: [String: (allowed: Int, blocked: Int)] = [:]
+        private let refresh = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+
+        private static let mapWidth: CGFloat = 640
+        private static let listWidth: CGFloat = 320
+
+        /// The list is added at the side, so the map keeps its size.
+        static func size(connections: Bool) -> NSSize {
+            NSSize(width: mapWidth + (connections ? listWidth : 0), height: 400)
+        }
+
+        var body: some View {
+            let size = MapPopover.size(connections: prefs.popoverConnections)
+            HStack(spacing: 0) {
+                VStack(spacing: 8) {
+                    HStack {
+                        Text(client.connected ? "Informant is running" : "Informant: daemon not connected").bold()
+                        Spacer()
+                        Text(detail).foregroundColor(.secondary).lineLimit(1).help(detail)
+                    }
+                    WorldMapRepresentable(
+                        map: geo.map, counts: counts,
+                        blocked: Set(client.config.settings.blockedCountries),
+                        selected: nil, colors: prefs.mapColors, live: prefs.liveTraffic,
+                        home: prefs.home(geo), client: client, alwaysVisible: true
+                    ) { _ in openMap() }
+                    .cornerRadius(6)
+                    .help("Where apps connected in the last hour. Click to open the full map.")
+                    HStack {
+                        Button(action: showOptions) { label("Options", "chevron.right") }
+                        Spacer()
+                        Button(action: { prefs.popoverConnections.toggle() }) {
+                            label("Connections", prefs.popoverConnections ? "chevron.left" : "chevron.right")
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(width: MapPopover.mapWidth)
+                if prefs.popoverConnections {
+                    MapConnections(client: client, colors: prefs.mapColors, geo: geo) {
+                        prefs.popoverConnections = false
+                    }
+                    .frame(width: MapPopover.listWidth)
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .onAppear(perform: load)
+            .onReceive(refresh) { _ in load() }
+        }
+
+        private func label(_ title: String, _ symbol: String) -> some View {
+            HStack(spacing: 4) {
+                Text(title)
+                Image(systemName: symbol)
+            }
+        }
+
+        private var detail: String {
+            let c = client.config
+            var parts = [String]()
+            if let err = client.status?.pfError { parts.append("⚠︎ " + err) }
+            if c.panic {
+                parts.append("Panic mode: filtering is off")
+            } else {
+                parts.append(c.settings.mode == .ask ? "Asking" : "Monitoring only")
+            }
+            let blocked = counts.values.reduce(0) { $0 + $1.blocked }
+            let total = counts.values.reduce(blocked) { $0 + $1.allowed }
+            parts.append("Last hour: \(total) connections, \(blocked) blocked")
+            return parts.joined(separator: " · ")
+        }
+
+        private func load() {
+            client.history.countryCounts(hours: 1) { counts = $0 }
+        }
+    }
+#endif

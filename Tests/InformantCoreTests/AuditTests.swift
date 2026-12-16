@@ -123,7 +123,7 @@ final class AuditTests: XCTestCase {
         cfg.settings.allowVPNInterfaces = true
         let p = PolicyInputs(config: cfg, vpnInterfaces: ["utun3", "evil0; pass all", "ipsec0"]).build()
         let lines = PFCompiler.rules(for: p).split(separator: "\n")
-        let allowedPrefixes = ["#", "table <inf_", "pass ", "block drop "]
+        let allowedPrefixes = ["#", "table <inf_", "pass ", "block drop ", "anchor \"apps\""]
         for l in lines { XCTAssertTrue(allowedPrefixes.contains { l.hasPrefix($0) }, String(l)) }
         XCTAssertFalse(lines.contains { $0.contains("evil") })
         XCTAssertTrue(lines.contains("pass out quick on utun3 all no state"))
@@ -307,7 +307,7 @@ final class AuditTests: XCTestCase {
 
     func testEveryVerdictHasALabel() {
         let reasons: [VerdictReason] = [
-            .loopback, .essential, .allowRule(UUID()), .temporaryAllow, .blockRule(UUID()),
+            .loopback, .essential, .allowRule(UUID()), .appRule(UUID()), .temporaryAllow, .blockRule(UUID()),
             .country("RU"), .feed("feodo"), .vpnPreset, .vpnInterface, .panic,
             .defaultAllow, .defaultBlock,
         ]

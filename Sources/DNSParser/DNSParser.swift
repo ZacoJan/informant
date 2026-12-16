@@ -31,12 +31,6 @@ public enum DNSParser {
     static let maxRecords = 64
     static let maxChainLength = 16
 
-    /// Returns the address answers of a successful response (see `Message.answers`).
-    public static func answers(_ msg: ArraySlice<UInt8>) -> [Answer] {
-        guard let m = parse(msg), m.isResponse else { return [] }
-        return m.answers
-    }
-
     public static func parse(_ msg: ArraySlice<UInt8>) -> Message? {
         let m = Array(msg)
         guard m.count >= 12, m.count <= 65535 else { return nil }
@@ -207,12 +201,6 @@ public enum PacketParser {
         return UDPDatagram(
             source: src.unmapped, destination: dst.unmapped, sourcePort: srcPort,
             destinationPort: dstPort, payload: frame[(udp + 8)..<payloadEnd])
-    }
-
-    /// UDP payload of an IPv4/IPv6 packet whose source port is 53.
-    public static func dnsPayload(frame: ArraySlice<UInt8>, linkHeaderLength: Int) -> ArraySlice<UInt8>? {
-        guard let d = udp(frame: frame, linkHeaderLength: linkHeaderLength), d.sourcePort == 53 else { return nil }
-        return d.payload
     }
 
     /// Splits a BPF read buffer into frames (macOS `struct bpf_hdr` layout,

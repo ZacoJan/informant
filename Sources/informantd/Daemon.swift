@@ -24,29 +24,61 @@
         private var policy = PolicySnapshot()
         private var dns = DNSCache(capacity: 20_000)
         private var countrySets: [String: CIDRSet] = [:]
+        private struct LoadedList {
+            var set: CIDRSet
+            var asns: [UInt32]
+        }
+        /// The lists that are on, and the addresses each covers, including
+        /// those of the networks it names. The others stay on disk.
+        private var lists: [String: LoadedList] = [:]
         private var feedSets: [String: CIDRSet] = [:]
+        /// Address ranges of networks blocked by number, by the user or a list.
+        private var networkRanges: [UInt32: ASNetwork] = [:]
+        private var networkSets: [UInt32: CIDRSet] = [:]
+        private var networksUpdated: Date?
+        private var networksTried = Date.distantPast
+        private var networksInFlight = false
+        private var networksError: String?
         private var feedStatus: [String: FeedStatus] = [:]
         private var tempAllow: [IPAddress: Date] = [:]
+        /// "Allow once" answers that count for one app only.
+        private var tempRules: [(rule: Rule, until: Date)] = []
         private var allowOnce: [String: Date] = [:]
         private var snoozed: [String: Date] = [:]
 
         private struct Tracked {
             var event: FlowEvent
             var prompted: Bool
+            var interface: String?
+            /// Bytes already added to the statistics.
+            var countedIn: UInt64 = 0
+            var countedOut: UInt64 = 0
         }
         private var flows: [String: Tracked] = [:]
+        /// Totals by country since the daemon started.
+        private var live: [String: PlaceTraffic] = [:]
         private var recent = Ring<FlowEvent>(capacity: 4096)
         private var recentlyClosed = RecentKeys(capacity: 4096)
         private var outbox: [FlowEvent] = []
         private var dropped: UInt64 = 0
-        private var nextFlowID: UInt64 = 1
+        /// Starts at the current time in microseconds, so ids stay unique across restarts.
+        private var nextFlowID = UInt64(max(1, Date().timeIntervalSince1970 * 1_000_000))
+
+        /// Connections whose app rule differs from the general policy, by flow key.
+        private var overrides: [String: AppOverride] = [:]
+        /// UDP sockets that are not connected, by flow key.
+        private var unconnected: [String: (app: String, port: UInt16)] = [:]
+        private var overridesDirty = false
+
+        private var stats = TrafficStats()
+        /// Connections open before the daemon started were counted before.
+        private var statsBaselineUntil = Date.distantPast
 
         private var prompts: [PromptRequest] = []
         private var unnamed = UnnamedFlows()
         private var failClosedDeadline: Date?
         private var policyDirty = false
-        private var lastImmediateRebuild: Date?
-        private var domainRuleIPs = Set<IPAddress>()
+        private var domainAddresses = DomainAddresses()
         private var lastForcedFeedRefresh: Date?
         private var timers: [DispatchSourceTimer] = []
 
@@ -57,9 +89,13 @@
             config = loadConfig()
             geo = try? MMDBReader(path: Paths.geoIP)
             if geo == nil { os_log("GeoIP database unavailable", log: log, type: .error) }
-            loadCachedFeeds()
+            loadSavedNetworks()
+            removeOldLists()
+            loadLists()
+            loadStatistics()
 
             pf.start()
+            pf.applyOverrides([])
             watcher = NetworkWatcher(queue: Daemon.queue) { [weak self] in self?.networkChanged() }
             network = NetworkState.current(store: watcher?.store)
             rebuildCountries()
@@ -70,16 +106,21 @@
             }
             dnsHelper.run(interfaces: network.interfaces)
 
+            statsBaselineUntil = Date().addingTimeInterval(3)
             monitor = FlowMonitor(queue: Daemon.queue) { [weak self] e in self?.monitorEvent(e) }
             monitor.start()
 
             server = XPCServer(daemon: self)
             server.start()
 
-            every(1) { [weak self] in self?.flushOutbox() }
             every(30) { [weak self] in self?.housekeeping() }
-            every(600) { [weak self] in self?.refreshFeeds(force: false) }
+            every(600) { [weak self] in
+                self?.refreshFeeds(force: false)
+                self?.refreshNetworks()
+                self?.saveStatistics()
+            }
             refreshFeeds(force: false)
+            refreshNetworks()
 
             if config.settings.enforcement == .failClosed && !config.failClosedConfirmed {
                 armFailClosedRevert()
@@ -92,9 +133,13 @@
         /// Clean shutdown. Fail-open removes all rules; fail-closed leaves them in place.
         func shutdown() {
             dnsHelper?.stop()
+            saveStatistics()
             if config.settings.enforcement == .failOpen || config.panic {
                 pf.flush()
                 pf.releaseToken()
+            } else {
+                // Exceptions for single connections must not outlive them.
+                pf.applyOverrides([])
             }
         }
 
@@ -115,11 +160,7 @@
 
                 case .addRule(let rule):
                     let r = try rule.validated()
-                    try mutateConfig { c in
-                        c.rules.removeAll { $0.target == r.target && $0.appIdentity == r.appIdentity }
-                        guard c.rules.count < Config.maxRules else { throw ValidationError("rule limit reached") }
-                        c.rules.append(r)
-                    }
+                    try mutateConfig { try $0.addRule(r) }
                     killStates(for: r)
 
                 case .replaceRule(let rule):
@@ -138,15 +179,7 @@
                         c.settings = validated
                         if enteringFailClosed { c.failClosedConfirmed = false }
                     }
-                    if enteringFailClosed {
-                        armFailClosedRevert()
-                    } else if validated.enforcement == .failOpen {
-                        failClosedDeadline = nil
-                    }
-                    if validated.enabledFeeds != old.enabledFeeds || validated.customFeeds != old.customFeeds {
-                        refreshFeeds(force: false)
-                    }
-                    server?.broadcast(.status(status()))
+                    settingsChanged(from: old, confirm: enteringFailClosed)
 
                 // These need no admin prompt, so accept them only while the
                 // "is your internet still working?" question is open.
@@ -173,6 +206,28 @@
                     }
                     lastForcedFeedRefresh = Date()
                     refreshFeeds(force: true)
+                    networksTried = .distantPast
+                    refreshNetworks()
+
+                case .importList(let name, let text, let allow):
+                    try importList(name: name, text: text, allow: allow)
+
+                case .exportBackup(let settings, let rules):
+                    return .backup(try backup(settings: settings, rules: rules))
+
+                case .importBackup(let b, let replaceRules):
+                    try importBackup(b, replaceRules: replaceRules)
+
+                case .statistics(let hours):
+                    return .statistics(stats.summary(hours: hours))
+
+                case .liveTraffic:
+                    return .liveTraffic(live)
+
+                case .clearStatistics:
+                    stats = TrafficStats()
+                    let files = try? FileManager.default.contentsOfDirectory(atPath: Paths.statistics)
+                    for f in files ?? [] { unlink(Paths.statistics + "/" + f) }
                 }
                 return .ok
             } catch {
@@ -180,29 +235,56 @@
             }
         }
 
+        /// What follows from new settings, once they are saved. With `confirm`,
+        /// fail-closed goes back to fail-open unless the user confirms it.
+        private func settingsChanged(from old: Settings, confirm: Bool) {
+            let new = config.settings
+            if confirm {
+                armFailClosedRevert()
+            } else if new.enforcement == .failOpen {
+                failClosedDeadline = nil
+            }
+            if new.enabledFeeds != old.enabledFeeds || new.customFeeds != old.customFeeds {
+                removeOldLists()
+                refreshFeeds(force: false)
+            }
+            if new.blockedASNs != old.blockedASNs { networksTried = .distantPast }
+            refreshNetworks()
+            server?.broadcast(.feeds(feedStatuses()))
+            server?.broadcast(.status(status()))
+        }
+
         private func snapshot(flowLimit: Int) -> DaemonSnapshot {
             DaemonSnapshot(
                 status: status(), config: config, prompts: prompts,
                 flows: Array(FlowEvent.latestPerFlow(recent.elements).suffix(flowLimit)),
-                feeds: config.settings.allFeeds.map {
-                    feedStatus[$0.id] ?? FeedStatus(id: $0.id, lastUpdated: nil, entries: 0, error: nil)
-                })
+                feeds: feedStatuses())
         }
 
+        private var listEntries = Memo<PolicySnapshot.Lists, (countries: Int, feeds: Int)>()
+
         private func status() -> DaemonStatus {
-            DaemonStatus(
+            let entries = listEntries.value(for: policy.lists()) {
+                (
+                    policy.countries.reduce(0) { $0 + $1.set.cidrs.count },
+                    policy.feeds.reduce(0) { $0 + $1.set.cidrs.count }
+                        + policy.networks.reduce(0) { $0 + $1.set.cidrs.count }
+                )
+            }
+            return DaemonStatus(
                 version: Daemon.version, monitor: monitor?.backend ?? "none", pfActive: pf.active,
                 pfError: pf.lastError, failClosedRevertDeadline: failClosedDeadline,
                 dnsHelperRunning: dnsHelper?.running ?? false, droppedEvents: dropped,
-                countryEntries: policy.countries.reduce(0) { $0 + $1.set.cidrs.count },
-                feedEntries: policy.feeds.reduce(0) { $0 + $1.set.cidrs.count },
+                countryEntries: entries.countries, feedEntries: entries.feeds,
                 dnsNames: dns.count, dnsHelperRestarts: dnsHelper?.restarts ?? 0, pfRepairs: pf.repairs,
                 trackedFlows: flows.count)
         }
 
         /// Cuts connections that were open before a single-address block.
         private func killStates(for r: Rule) {
-            if r.action == .block, case .network(let c) = r.target, c.isHost { pf.killStates(to: c.network) }
+            if r.action == .block, !r.isAppOnly, case .network(let c) = r.target, c.isHost {
+                pf.killStates(to: c.network)
+            }
         }
 
         // MARK: Prompts
@@ -220,8 +302,18 @@
             switch decision {
             case .allowOnce:
                 allowOnce[destKey] = Date().addingTimeInterval(3600)
-                if policy.evaluate(ip: p.remote, port: p.remotePort, proto: p.proto).allowed == false {
-                    tempAllow[p.remote] = Date().addingTimeInterval(15 * 60)
+                if !policy.evaluate(
+                    app: p.app.identity, hostname: p.hostname, ip: p.remote, port: p.remotePort, proto: p.proto
+                ).allowed {
+                    let until = Date().addingTimeInterval(15 * 60)
+                    if config.settings.approvalsPerApp {
+                        let rule = Rule(
+                            action: .allow, target: .network(CIDR(host: p.remote.unmapped)),
+                            appIdentity: p.app.identity, appName: p.app.displayName, appOnly: true)
+                        tempRules.append((rule, until))
+                    } else {
+                        tempAllow[p.remote] = until
+                    }
                     rebuildPolicy(now: true)
                 }
             case .allowAlways(let scope):
@@ -229,10 +321,14 @@
                 let rule = try Rule(
                     action: .allow, target: target, appIdentity: p.app.identity, appName: p.app.displayName
                 ).validated()
-                try mutateConfig { c in
-                    guard c.rules.count < Config.maxRules else { throw ValidationError("rule limit reached") }
-                    c.rules.append(rule)
-                }
+                try mutateConfig { try $0.addRule(rule) }
+            case .blockForApp(let scope):
+                guard let target = p.target(for: scope) else { throw ValidationError("invalid scope") }
+                let rule = try Rule(
+                    action: .block, target: target, appIdentity: p.app.identity, appName: p.app.displayName,
+                    appOnly: true
+                ).validated()
+                try mutateConfig { try $0.addRule(rule) }
             case .block(let scope):
                 if scope == .country {
                     guard let code = p.country else { throw ValidationError("destination country unknown") }
@@ -244,12 +340,9 @@
                     let rule = try Rule(
                         action: .block, target: target, appIdentity: p.app.identity, appName: p.app.displayName
                     ).validated()
-                    try mutateConfig { c in
-                        guard c.rules.count < Config.maxRules else { throw ValidationError("rule limit reached") }
-                        c.rules.append(rule)
-                    }
+                    try mutateConfig { try $0.addRule(rule) }
                 }
-                pf.killStates(to: p.remote)
+                if scope != .everything { pf.killStates(to: p.remote) }
             }
             snoozed[p.coalescingKey] = Date().addingTimeInterval(60)
         }
@@ -284,36 +377,73 @@
         private func monitorEvent(_ e: FlowMonitor.Event) {
             switch e {
             case .removed(let key):
-                guard var t = flows.removeValue(forKey: key) else { return }
-                t.event.state = .closed
-                t.event.time = Date()
-                emit(t.event)
+                unconnected[key] = nil
+                setOverride(key, nil)
+                _ = finish(key)
             case .update(let s):
                 if s.remote.isUnspecified || s.remotePort == 0 {
+                    // A UDP socket can be disconnected and then send anywhere.
+                    if s.proto == .udp, flows[s.key] != nil { _ = finish(s.key) }
                     // Not connected yet: look up the app now, while the process exists.
-                    if flows[s.key] == nil { _ = identity.info(pid: s.pid) }
+                    if flows[s.key] == nil {
+                        let app = identity.info(pid: s.pid, fallbackName: s.processName).identity
+                        if s.proto == .udp, s.localPort != 0, unconnected.count < 10_000,
+                            unconnected[s.key]?.port != s.localPort
+                        {
+                            unconnected[s.key] = (app, s.localPort)
+                            setOverride(s.key, policy.unconnectedOverride(app: app, localPort: s.localPort))
+                        }
+                    }
                     return
                 }
-                if s.remote.isLoopback { return }
+                unconnected[s.key] = nil
+                if s.remote.isLoopback {
+                    setOverride(s.key, nil)
+                    return
+                }
+                // Built only when needed: this runs for every socket every two seconds.
+                var closedKey: String { "\(s.key)|\(s.localPort)|\(s.remote)|\(s.remotePort)" }
+                // A UDP socket can be pointed at another address: a new connection,
+                // though its byte counts carry on.
+                var counted: (UInt64, UInt64) = (0, 0)
+                if let e = flows[s.key]?.event, e.remote != s.remote || e.remotePort != s.remotePort,
+                    let old = finish(s.key)
+                {
+                    counted = (old.countedIn, old.countedOut)
+                }
                 if var t = flows[s.key] {
+                    if t.event.localPort != s.localPort || t.interface != s.interface {
+                        t.event.localPort = s.localPort
+                        t.interface = s.interface
+                        updateOverride(s.key, t)
+                    }
                     let stateChanged = t.event.state != s.state
                     t.event.bytesIn = max(t.event.bytesIn, s.bytesIn)
                     t.event.bytesOut = max(t.event.bytesOut, s.bytesOut)
                     t.event.state = s.state
+                    count(&t)
                     flows[s.key] = t
                     if stateChanged {
                         t.event.time = Date()
                         emit(t.event)
                     }
-                    if s.state == .closed { flows[s.key] = nil }
+                    if s.state == .closed {
+                        flows[s.key] = nil
+                        setOverride(s.key, nil)
+                        // Later reports about it are not a new connection.
+                        _ = recentlyClosed.insert(closedKey)
+                    }
                     return
                 }
                 // A short connection may already be closed when first seen.
                 // Record it once and still prompt for it.
                 if s.state == .closed {
-                    guard recentlyClosed.insert(s.key) else { return }
+                    guard recentlyClosed.insert(closedKey) else { return }
                 }
-                if flows.count > 50_000 { flows.removeAll(keepingCapacity: true) }
+                if flows.count > 50_000 {
+                    for key in flows.keys { setOverride(key, nil) }
+                    flows.removeAll(keepingCapacity: true)
+                }
                 let app = identity.info(pid: s.pid, fallbackName: s.processName)
                 let hostname = dns.name(for: s.remote)
                 let ev = FlowEvent(
@@ -321,17 +451,142 @@
                     remote: s.remote, remotePort: s.remotePort, hostname: hostname,
                     country: geo?.countryCode(s.remote), state: s.state, bytesIn: s.bytesIn,
                     bytesOut: s.bytesOut,
-                    verdict: policy.evaluate(ip: s.remote, port: s.remotePort, proto: s.proto, interface: s.interface))
+                    verdict: policy.evaluate(
+                        app: app.identity, hostname: hostname, ip: s.remote, port: s.remotePort, proto: s.proto,
+                        interface: s.interface))
                 nextFlowID += 1
-                if s.state != .closed { flows[s.key] = Tracked(event: ev, prompted: true) }
+                var t = Tracked(
+                    event: ev, prompted: true, interface: s.interface, countedIn: counted.0, countedOut: counted.1)
+                countNew(&t)
+                if s.state != .closed {
+                    flows[s.key] = t
+                    updateOverride(s.key, t)
+                }
                 if hostname == nil { unnamed.add(ip: s.remote.unmapped, key: s.key, id: ev.id) }
                 emit(ev)
                 maybePrompt(ev)
             }
         }
 
+        /// Ends a connection in the records and returns it.
+        private func finish(_ key: String) -> Tracked? {
+            guard var t = flows.removeValue(forKey: key) else { return nil }
+            t.event.state = .closed
+            t.event.time = Date()
+            emit(t.event)
+            return t
+        }
+
+        // MARK: App rules
+
+        private func updateOverride(_ key: String, _ t: Tracked) {
+            let e = t.event
+            setOverride(
+                key,
+                policy.override(
+                    app: e.app.identity, hostname: e.hostname, proto: e.proto, localPort: e.localPort,
+                    remote: e.remote, remotePort: e.remotePort, interface: t.interface))
+        }
+
+        /// Records what pf must do with one connection. Changes made in one go
+        /// are loaded together.
+        private func setOverride(_ key: String, _ o: AppOverride?) {
+            guard overrides[key] != o else { return }
+            overrides[key] = o
+            guard !overridesDirty else { return }
+            overridesDirty = true
+            Daemon.queue.async { [weak self] in self?.loadOverrides() }
+        }
+
+        private func loadOverrides() {
+            guard overridesDirty else { return }
+            overridesDirty = false
+            pf.applyOverrides(Array(overrides.values))
+        }
+
+        /// Applies a changed policy to connections that are already open.
+        private func reevaluateFlows() {
+            for (key, var t) in flows {
+                updateOverride(key, t)
+                let e = t.event
+                let v = policy.evaluate(
+                    app: e.app.identity, hostname: e.hostname, ip: e.remote, port: e.remotePort, proto: e.proto,
+                    interface: t.interface)
+                guard v != e.verdict else { continue }
+                t.event.verdict = v
+                flows[key] = t
+                emit(t.event)
+            }
+            for (key, u) in unconnected {
+                setOverride(key, policy.unconnectedOverride(app: u.app, localPort: u.port))
+            }
+            loadOverrides()
+        }
+
+        // MARK: Statistics
+
+        private func countNew(_ t: inout Tracked) {
+            if Date() < statsBaselineUntil {
+                t.countedIn = t.event.bytesIn
+                t.countedOut = t.event.bytesOut
+                return
+            }
+            let e = t.event
+            stats.record(
+                app: e.app, place: TrafficStats.place(country: e.country, ip: e.remote), port: e.remotePort,
+                proto: e.proto, TrafficCounter(connections: 1, blocked: e.verdict.allowed ? 0 : 1))
+            if !e.verdict.allowed, let c = e.country { live[c, default: PlaceTraffic()].blocked += 1 }
+            count(&t)
+        }
+
+        /// Adds the bytes transferred since the last call.
+        private func count(_ t: inout Tracked) {
+            let e = t.event
+            guard e.bytesIn > t.countedIn || e.bytesOut > t.countedOut else { return }
+            let new = TrafficCounter(
+                bytesIn: e.bytesIn - min(t.countedIn, e.bytesIn),
+                bytesOut: e.bytesOut - min(t.countedOut, e.bytesOut))
+            stats.record(
+                app: e.app, place: TrafficStats.place(country: e.country, ip: e.remote), port: e.remotePort,
+                proto: e.proto, new)
+            if e.verdict.allowed, let c = e.country {
+                live[c, default: PlaceTraffic()].bytesIn &+= new.bytesIn
+                live[c, default: PlaceTraffic()].bytesOut &+= new.bytesOut
+            }
+            t.countedIn = max(t.countedIn, e.bytesIn)
+            t.countedOut = max(t.countedOut, e.bytesOut)
+        }
+
+        private func loadStatistics() {
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: Paths.statistics)) ?? []
+            for f in files where f.hasSuffix(".json") {
+                guard let day = Int(f.dropLast(5)),
+                    let data = FileManager.default.contents(atPath: Paths.statistics + "/" + f),
+                    let saved = try? JSONDecoder().decode(TrafficStats.Day.self, from: data)
+                else { continue }
+                stats.load(day: day, saved)
+            }
+        }
+
+        private func saveStatistics() {
+            for day in stats.prune() { unlink(Paths.statistics + "/\(day).json") }
+            for day in stats.unsaved {
+                guard let d = stats.days[day], let data = try? JSONEncoder().encode(d) else { continue }
+                do {
+                    try FileSecurity.writeAtomically(data, to: Paths.statistics + "/\(day).json")
+                    stats.markSaved(day)
+                } catch {
+                    os_log("could not save statistics: %{public}@", log: log, type: .error, "\(error)")
+                }
+            }
+        }
+
         private func emit(_ e: FlowEvent) {
             recent.append(e)
+            // A timer runs only while there is something to send.
+            if outbox.isEmpty {
+                Daemon.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.flushOutbox() }
+            }
             if outbox.count < 2000 { outbox.append(e) } else { dropped += 1 }
         }
 
@@ -348,16 +603,23 @@
             let ip = rawIP.unmapped
             dns.insert(ip: ip, name: name)
             nameRecentFlows(to: ip, name)
-            guard !domainRuleIPs.contains(ip) else { return }
+            guard domainAddresses.learn(ip: ip, name: name) else { return }
             var block = false, allow = false
-            for r in config.rules {
+            let rules = config.effectiveRules
+            for r in rules where !r.isAppOnly {
                 guard case .domain(let d) = r.target, Domain.matches(host: name, domain: d) else { continue }
                 if r.action == .block { block = true } else { allow = true }
             }
-            guard block || allow else { return }
+            guard block || allow else {
+                // App rules match the name at once; this adds the address too.
+                let forApp = rules.contains {
+                    $0.isAppOnly && $0.target != .any && $0.matches(ip: ip, hostname: name)
+                }
+                if forApp { rebuildPolicy(now: false) }
+                return
+            }
             // The app connects as soon as it gets this answer, so add the address
             // to pf right away, then rebuild the full policy.
-            domainRuleIPs.insert(ip)
             if !config.panic {
                 if allow { pf.addToTable(PFCompiler.Table.allow, ip) }
                 if block { pf.addToTable(PFCompiler.Table.block, ip) }
@@ -370,7 +632,11 @@
             for u in unnamed.take(ip: ip) {
                 if var t = flows[u.key], t.event.id == u.id {
                     t.event.hostname = name
+                    t.event.verdict = policy.evaluate(
+                        app: t.event.app.identity, hostname: name, ip: t.event.remote, port: t.event.remotePort,
+                        proto: t.event.proto, interface: t.interface)
                     flows[u.key] = t
+                    updateOverride(u.key, t)
                     emit(t.event)
                 } else if var e = recent.elements.last(where: { $0.id == u.id }) {
                     e.hostname = name
@@ -404,20 +670,30 @@
                 return
             }
             policyDirty = false
-            lastImmediateRebuild = Date()
             let domains = config.rules.compactMap { r -> String? in
                 if case .domain(let d) = r.target { return d }; return nil
             }
-            let resolutions =
-                domains.isEmpty
-                ? [] : dns.entries.filter { e in domains.contains { Domain.matches(host: e.1, domain: $0) } }
-            domainRuleIPs = Set(resolutions.map(\.0))
+            domainAddresses.track(Set(domains), known: dns.entries)
+            var current = config
+            current.rules += tempRules.map(\.rule)
+            // Addresses opened for every app before the setting was turned on.
+            if config.settings.approvalsPerApp { tempAllow = [:] }
             let inputs = PolicyInputs(
-                config: config, dynamicEssentials: network.essentials, resolutions: resolutions,
-                countrySets: countrySets, feedSets: feedSets,
+                config: current, dynamicEssentials: network.essentials, resolutions: domainAddresses.resolutions,
+                countrySets: countrySets, networkSets: networkSets, feedSets: feedSets,
                 temporaryAllow: Array(tempAllow.keys), vpnInterfaces: network.vpnInterfaces)
             policy = inputs.build()
             pf.apply(policy)
+            reevaluateFlows()
+            // A list that just arrived may have settled waiting questions.
+            resolvePrompts {
+                let v = policy.evaluate(
+                    app: $0.app.identity, hostname: $0.hostname, ip: $0.remote, port: $0.remotePort, proto: $0.proto)
+                switch v.reason {
+                case .allowList, .country, .network, .feed: return true
+                default: return false
+                }
+            }
         }
 
         private func rebuildCountries() {
@@ -473,7 +749,9 @@
         private func loadConfig() -> Config {
             guard let data = FileManager.default.contents(atPath: Paths.config) else { return Config() }
             do {
-                return try IPC.decode(Config.self, from: data).validated()
+                var c = try IPC.decode(Config.self, from: data)
+                c.settings.dropInvalidLists()
+                return try c.validated()
             } catch {
                 // Never fail closed because of a bad file. Keep it and start with defaults.
                 os_log(
@@ -491,8 +769,10 @@
             c = try c.validated()
             try FileSecurity.writeAtomically(try IPC.encode(c), to: Paths.config)
             let countriesChanged = c.settings.blockedCountries != config.settings.blockedCountries
+            let listsChanged = c.settings.enabledFeeds != config.settings.enabledFeeds
             config = c
             if countriesChanged { rebuildCountries() }
+            if listsChanged { loadLists() }
             rebuildPolicy(now: true)
             // One answer can cover other waiting prompts, such as a whole country.
             resolvePrompts {
@@ -504,71 +784,290 @@
 
         // MARK: Feeds
 
-        private func loadCachedFeeds() {
-            for feed in config.settings.allFeeds {
-                let path = Paths.feeds + "/\(feed.id).txt"
+        private func listPath(_ id: String) -> String { Paths.feeds + "/\(id).txt" }
+
+        private func modified(_ path: String) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate]) as? Date
+        }
+
+        private func loadSavedNetworks() {
+            guard let data = FileManager.default.contents(atPath: Paths.networks),
+                let saved = ASNRanges.parse(String(decoding: data, as: UTF8.self))
+            else { return }
+            networkRanges = saved
+            networksUpdated = modified(Paths.networks)
+        }
+
+        /// Reads lists that were turned on, and lets go of those turned off.
+        private func loadLists() {
+            let enabled = Set(config.settings.enabledFeeds)
+            lists = lists.filter { enabled.contains($0.key) }
+            feedStatus = feedStatus.filter { enabled.contains($0.key) }
+            feedsTried = feedsTried.filter { enabled.contains($0.key) }
+            for id in enabled where lists[id] == nil {
+                let path = listPath(id)
                 guard let data = FileManager.default.contents(atPath: path) else { continue }
-                let parsed = FeedParser.parse(String(decoding: data, as: UTF8.self))
-                feedSets[feed.id] = CIDRSet(parsed.entries)
-                let mtime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate]) as? Date
-                feedStatus[feed.id] = FeedStatus(
-                    id: feed.id, lastUpdated: mtime, entries: parsed.entries.count, error: nil)
+                setList(FeedParser.parse(String(decoding: data, as: UTF8.self)), for: id, updated: modified(path))
+            }
+            rebuildListSets()
+        }
+
+        private func setList(_ list: FeedParseResult, for id: String, updated: Date?) {
+            lists[id] = LoadedList(set: CIDRSet(list.entries), asns: list.asns)
+            feedStatus[id] = FeedStatus(
+                id: id, lastUpdated: updated, entries: list.count, error: nil,
+                networks: list.asns.isEmpty ? nil : list.asns.count)
+        }
+
+        /// Puts together what each list blocks: its addresses and those of its networks.
+        private func rebuildListSets() {
+            feedSets = lists.mapValues { list in
+                let networks = list.asns.flatMap { networkRanges[$0]?.cidrs ?? [] }
+                return networks.isEmpty ? list.set : list.set.union(CIDRSet(networks))
+            }
+            networkSets = networkRanges.mapValues { CIDRSet($0.cidrs) }
+            // However it got there, a list never blocks a large part of the internet.
+            let tooMuch = "not used: it covers too much of the internet"
+            for (id, set) in feedSets {
+                if FeedSanity.coversTooMuch(set) {
+                    feedSets[id] = nil
+                    feedStatus[id]?.error = tooMuch
+                } else if feedStatus[id]?.error == tooMuch {
+                    feedStatus[id]?.error = nil
+                }
             }
         }
 
+        /// The state of every list, and of every network the user blocked.
+        private func feedStatuses() -> [FeedStatus] {
+            config.settings.allFeeds.map { feed in
+                var s = feedStatus[feed.id] ?? FeedStatus(id: feed.id, lastUpdated: nil, entries: 0, error: nil)
+                if s.error == nil, s.networks != nil, config.settings.enabledFeeds.contains(feed.id) {
+                    s.error = networksError
+                }
+                return s
+            }
+                + config.settings.blockedASNs.map { n in
+                    let net = networkRanges[n]
+                    return FeedStatus(
+                        id: "AS\(n)", lastUpdated: net == nil ? nil : networksUpdated, entries: net?.cidrs.count ?? 0,
+                        error: networksError, name: net?.name)
+                }
+        }
+
+        private func importList(name: String, text: String, allow: Bool) throws {
+            let list = try usableList(text)
+            let title = AppInfo.cleanName(name.trimmingCharacters(in: .whitespacesAndNewlines), limit: 64)
+            var feed = FeedSource(
+                importedAs: title.isEmpty ? "My list" : title, info: "Imported. Never changes by itself.")
+            feed.isAllowList = allow
+            try FileSecurity.writeAtomically(Data(list.text.utf8), to: listPath(feed.id))
+            do {
+                try mutateConfig {
+                    $0.settings.customFeeds.append(feed)
+                    $0.settings.enabledFeeds.append(feed.id)
+                }
+            } catch {
+                removeOldLists()
+                throw error
+            }
+            refreshNetworks()
+            server?.broadcast(.feeds(feedStatuses()))
+        }
+
+        private func backup(settings: Bool, rules: Bool) throws -> Backup {
+            var b = Backup()
+            if rules { b.rules = config.rules }
+            guard settings else { return b }
+            b.settings = config.settings
+            var size = 0
+            b.lists = try config.settings.customFeeds.filter(\.isImported).map { feed in
+                guard let data = FileManager.default.contents(atPath: listPath(feed.id)) else {
+                    throw ValidationError(
+                        "The addresses of the list \"\(feed.name)\" are missing. Remove it and try again.")
+                }
+                size += data.count
+                guard size <= Backup.maxListBytes else {
+                    throw ValidationError("Your lists are too large to export. Export only the rules instead.")
+                }
+                return Backup.SavedList(id: feed.id, text: String(decoding: data, as: UTF8.self))
+            }
+            return b
+        }
+
+        /// Checks everything again, whatever the app did, and applies all of it or nothing.
+        private func importBackup(_ raw: Backup, replaceRules: Bool) throws {
+            let b = try raw.checked().withFreshListIDs()
+            let lists = try (b.lists ?? []).map { saved -> (id: String, text: String) in
+                (saved.id, try usableList(saved.text).text)
+            }
+            let old = config.settings
+            let confirm = b.settings?.enforcement == .failClosed
+            do {
+                for l in lists { try FileSecurity.writeAtomically(Data(l.text.utf8), to: listPath(l.id)) }
+                try mutateConfig { c in
+                    if let s = b.settings { c.settings = s }
+                    // Even if it was on already: other settings may have cut the connection.
+                    if confirm { c.failClosedConfirmed = false }
+                    if let r = b.rules { try c.addRules(r, replacingAll: replaceRules) }
+                }
+            } catch {
+                removeOldLists()
+                throw error
+            }
+            if b.settings != nil { settingsChanged(from: old, confirm: confirm) }
+        }
+
+        /// Reads a list from a file, and refuses it if it covers too much.
+        private func usableList(_ text: String) throws -> FeedParseResult {
+            let list = FeedParser.parse(text)
+            switch FeedSanity.check(newCount: list.count, previousCount: nil, set: CIDRSet(list.entries)) {
+            case .reject(let why): throw ValidationError(why)
+            case .accept: return list
+            }
+        }
+
+        /// Deletes the saved entries of lists that were removed.
+        private func removeOldLists() {
+            let known = Set(config.settings.allFeeds.map { $0.id + ".txt" } + ["_networks.txt"])
+            for file in (try? FileManager.default.contentsOfDirectory(atPath: Paths.feeds)) ?? []
+            where !known.contains(file) {
+                unlink(Paths.feeds + "/" + file)
+            }
+        }
+
+        // MARK: Networks
+
+        private var wantedByLists: Set<UInt32> {
+            Set(config.settings.enabledFeeds.flatMap { lists[$0]?.asns ?? [] })
+        }
+
+        /// Looks up the addresses of blocked networks: at once when the user adds
+        /// one or turns on a list, at most daily when a list grows, and weekly to
+        /// stay current.
+        private func refreshNetworks() {
+            let byHand = Set(config.settings.blockedASNs)
+            let wanted = byHand.union(wantedByLists)
+            guard !wanted.isEmpty, !networksInFlight else { return }
+            let age = Date().timeIntervalSince(networksUpdated ?? .distantPast)
+            let missing = wanted.subtracting(networkRanges.keys)
+            // A list that was just turned on. One that only gained a few networks can wait.
+            let newList = config.settings.enabledFeeds.contains { id in
+                let asns = lists[id]?.asns ?? []
+                return asns.filter { missing.contains($0) }.count * 10 > asns.count
+            }
+            let urgent = newList || !missing.isDisjoint(with: byHand) || networkRanges.isEmpty
+            guard urgent || age > FeedCatalog.networkRefreshInterval || (!missing.isEmpty && age > 86400) else {
+                return
+            }
+            // After a failure, wait before trying again.
+            guard Date().timeIntervalSince(networksTried) > 3000 else { return }
+            networksTried = Date()
+            networksInFlight = true
+            downloads.addOperation { [weak self] in
+                let outcome = Result { try FeedFetcher.fetchNetworks(wanted) }
+                Daemon.queue.async { self?.finishNetworks(outcome) }
+            }
+        }
+
+        private func finishNetworks(_ outcome: Result<[UInt32: ASNetwork], Error>) {
+            networksInFlight = false
+            switch outcome {
+            case .failure(let e):
+                networksError = "could not look up networks: \(e)"
+            case .success(let found):
+                do {
+                    try FileSecurity.writeAtomically(Data(ASNRanges.text(found).utf8), to: Paths.networks)
+                    networkRanges = found
+                    networksUpdated = Date()
+                    networksTried = .distantPast
+                    networksError = nil
+                    rebuildListSets()
+                    rebuildPolicy(now: false)
+                } catch {
+                    networksError = "could not save networks: \(error)"
+                }
+            }
+            server?.broadcast(.feeds(feedStatuses()))
+            // More may have been added in the meantime.
+            if networksError == nil { refreshNetworks() }
+        }
+
         private var feedsInFlight = Set<String>()
+        private var feedsTried: [String: Date] = [:]
+        /// Two at a time, so that many lists do not mean many helpers at once.
+        private let downloads: OperationQueue = {
+            let q = OperationQueue()
+            q.maxConcurrentOperationCount = 2
+            q.qualityOfService = .utility
+            return q
+        }()
 
         private func refreshFeeds(force: Bool) {
             let enabled = Set(config.settings.enabledFeeds)
-            for feed in config.settings.allFeeds where enabled.contains(feed.id) && !feedsInFlight.contains(feed.id) {
+            for feed in config.settings.allFeeds
+            where enabled.contains(feed.id) && !feed.isImported && !feedsInFlight.contains(feed.id) {
                 let last = feedStatus[feed.id]?.lastUpdated ?? .distantPast
-                // Every 12 hours, give or take one, so installs don't all fetch at once.
+                // Every 12 to 13 hours, so installs don't all fetch at once.
                 let interval = FeedCatalog.refreshInterval + Double(abs(feed.id.hashValue % 3600))
-                guard force || Date().timeIntervalSince(last) > interval else { continue }
+                // After a failure, wait: some publishers block Macs that ask too often.
+                let tried = feedsTried[feed.id] ?? .distantPast
+                guard force || (Date().timeIntervalSince(last) > interval && Date().timeIntervalSince(tried) > 3000)
+                else { continue }
+                feedsTried[feed.id] = Date()
                 feedsInFlight.insert(feed.id)
                 let previous = feedStatus[feed.id]?.entries
-                DispatchQueue.global(qos: .utility).async { [weak self] in
-                    let outcome: Result<FeedFetcher.Result, Error> = Result { try FeedFetcher.fetch(feed) }
+                downloads.addOperation { [weak self] in
+                    let outcome = Result { try FeedFetcher.fetch(feed) }
                     Daemon.queue.async { self?.finishFeed(feed, previous: previous, outcome) }
                 }
             }
         }
 
-        private func finishFeed(_ feed: FeedSource, previous: Int?, _ outcome: Result<FeedFetcher.Result, Error>) {
+        private func finishFeed(_ feed: FeedSource, previous: Int?, _ outcome: Result<FeedParseResult, Error>) {
             feedsInFlight.remove(feed.id)
+            // Removed or turned off while it was downloading.
+            guard config.settings.allFeeds.contains(feed), config.settings.enabledFeeds.contains(feed.id) else {
+                return
+            }
             var status = feedStatus[feed.id] ?? FeedStatus(id: feed.id, lastUpdated: nil, entries: 0, error: nil)
             switch outcome {
             case .failure(let e):
                 status.error = "\(e)"
             case .success(let r):
-                switch FeedSanity.check(newCount: r.entries.count, previousCount: previous) {
+                switch FeedSanity.check(
+                    newCount: r.count, previousCount: previous, set: CIDRSet(r.entries))
+                {
                 case .reject(let why):
                     status.error = "update refused, keeping previous list: \(why)"
                 case .accept:
-                    let text = PFCompiler.tableFile(r.entries)
                     do {
-                        try FileSecurity.writeAtomically(Data(text.utf8), to: Paths.feeds + "/\(feed.id).txt")
-                        feedSets[feed.id] = CIDRSet(r.entries)
-                        status = FeedStatus(id: feed.id, lastUpdated: Date(), entries: r.entries.count, error: nil)
+                        try FileSecurity.writeAtomically(Data(r.text.utf8), to: listPath(feed.id))
+                        setList(r, for: feed.id, updated: Date())
+                        rebuildListSets()
                         rebuildPolicy(now: false)
+                        refreshNetworks()
+                        status = feedStatus[feed.id] ?? status
                     } catch {
                         status.error = "could not save feed: \(error)"
                     }
                 }
             }
             feedStatus[feed.id] = status
-            server?.broadcast(.feeds(config.settings.allFeeds.compactMap { feedStatus[$0.id] }))
+            server?.broadcast(.feeds(feedStatuses()))
         }
 
         // MARK: Housekeeping
 
         private func housekeeping() {
             let now = Date()
-            let before = tempAllow.count
+            let before = tempAllow.count + tempRules.count
+            tempRules.removeAll { $0.until <= now }
             tempAllow = tempAllow.filter { $0.value > now }
             allowOnce = allowOnce.filter { $0.value > now }
             snoozed = snoozed.filter { $0.value > now }
             unnamed.prune(now: now)
+            if domainAddresses.prune(now: now) { rebuildPolicy(now: false) }
             // Unanswered prompts expire. In fail-open mode the connection continues.
             let expired = prompts.filter { now.timeIntervalSince($0.created) > 120 }
             for p in expired {
@@ -576,8 +1075,10 @@
                 server?.broadcast(.promptResolved(p.id))
             }
             prompts.removeAll { now.timeIntervalSince($0.created) > 120 }
-            if tempAllow.count != before { rebuildPolicy(now: false) }
+            if tempAllow.count + tempRules.count != before { rebuildPolicy(now: false) }
             pf.verify()
+            // Loads them again if pf was unavailable or refused them; otherwise a no-op.
+            pf.applyOverrides(Array(overrides.values))
             if !(dnsHelper?.running ?? true) { dnsHelper.run(interfaces: network.interfaces) }
             server?.broadcast(.status(status()))
         }

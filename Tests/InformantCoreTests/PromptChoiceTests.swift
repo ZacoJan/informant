@@ -13,7 +13,7 @@ final class PromptChoiceTests: XCTestCase {
 
     func testChoicesForASubdomain() {
         let c = prompt("151.101.195.19", host: "www.mozilla.org").choices(countryName: "Canada")
-        XCTAssertEqual(c.map(\.scope), [.host, .domain, .ip, .nearby, .wide, .country])
+        XCTAssertEqual(c.map(\.scope), [.host, .domain, .ip, .nearby, .wide, .country, .everything])
         XCTAssertEqual(c[0].title, "This website: www.mozilla.org")
         XCTAssertEqual(c[1].title, "All of mozilla.org")
         XCTAssertEqual(c[2].title, "Only this address: 151.101.195.19")
@@ -28,15 +28,15 @@ final class PromptChoiceTests: XCTestCase {
 
     func testNoDuplicateWhenHostIsTheDomain() {
         let c = prompt("93.184.215.14", host: "example.com", country: nil).choices(countryName: nil)
-        XCTAssertEqual(c.map(\.scope), [.host, .ip, .nearby, .wide])
+        XCTAssertEqual(c.map(\.scope), [.host, .ip, .nearby, .wide, .everything])
         XCTAssertEqual(c[0].title, "example.com and its subdomains")
     }
 
     func testChoicesWithoutHostname() {
         let c = prompt("203.0.113.9", host: nil).choices(countryName: nil)
-        XCTAssertEqual(c.map(\.scope), [.ip, .nearby, .wide, .country])
+        XCTAssertEqual(c.map(\.scope), [.ip, .nearby, .wide, .country, .everything])
         XCTAssertEqual(c[0].detail, "Just this one server.")
-        XCTAssertEqual(c.last?.title, "All of CA", "falls back to the code without a name")
+        XCTAssertEqual(c[3].title, "All of CA", "falls back to the code without a name")
     }
 
     func testNetworkTargets() {
@@ -69,7 +69,8 @@ final class PromptChoiceTests: XCTestCase {
         XCTAssertFalse(settles([]))
         XCTAssertTrue(settles([Rule(action: .allow, target: net)]))
         XCTAssertTrue(settles([Rule(action: .allow, target: net, appIdentity: "app")]))
-        XCTAssertFalse(settles([Rule(action: .allow, target: net, appIdentity: "other")]))
+        XCTAssertTrue(settles([Rule(action: .allow, target: net, appIdentity: "other")]), "approvals are shared")
+        XCTAssertFalse(settles([Rule(action: .allow, target: net, appIdentity: "other", appOnly: true)]))
         XCTAssertTrue(settles([Rule(action: .block, target: net, appIdentity: "other")]), "blocks apply to every app")
         XCTAssertTrue(settles([Rule(action: .block, target: .domain("example.com"))]))
         XCTAssertFalse(settles([Rule(action: .block, target: .domain("example.com"))], host: nil))

@@ -11,6 +11,12 @@
             var truncated: Bool
         }
 
+        /// `reaped` is only used while holding `lock`.
+        private final class Child: @unchecked Sendable {
+            let lock = NSLock()
+            var reaped = false
+        }
+
         static func run(
             _ path: String, _ args: [String], input: Data? = nil, inherit: [Int32] = [],
             maxOutput: Int = 1 << 20, timeout: TimeInterval = 30, mergeStderr: Bool = true
@@ -36,12 +42,11 @@
                 }
             }
             // Never signal a pid that was already reaped and may be reused.
-            let lock = NSLock()
-            var reaped = false
+            let child = Child()
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                lock.lock()
-                if !reaped { kill(pid, SIGKILL) }
-                lock.unlock()
+                child.lock.lock()
+                if !child.reaped { kill(pid, SIGKILL) }
+                child.lock.unlock()
             }
 
             var out = Data()
@@ -55,10 +60,10 @@
             }
             close(outFD)
             var status: Int32 = 0
-            lock.lock()
+            child.lock.lock()
             while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-            reaped = true
-            lock.unlock()
+            child.reaped = true
+            child.lock.unlock()
             let code: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1
             return Result(status: code, output: out, truncated: truncated)
         }

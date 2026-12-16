@@ -30,14 +30,6 @@ public final class MMDBReader {
             if case .string(let s) = self { return s }
             return nil
         }
-
-        public var doubleValue: Double? {
-            switch self {
-            case .double(let d): return d
-            case .float(let f): return Double(f)
-            default: return nil
-            }
-        }
     }
 
     private let buf: [UInt8]

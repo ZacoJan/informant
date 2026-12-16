@@ -13,6 +13,10 @@ IP Geolocation by DB-IP. The file is redistributed unmodified.
 Informant ships no feed data. When you enable a feed, your Mac downloads it directly from its publisher,
 and the publisher's terms apply:
 - abuse.ch Feodo Tracker – CC0
-- Spamhaus DROP / DROPv6 – https://www.spamhaus.org/drop/
+- Spamhaus DROP / DROPv6 / ASN-DROP – https://www.spamhaus.org/drop/terms/, © The Spamhaus Project
+- C2IntelFeeds – https://github.com/drb-ra/C2IntelFeeds (no license stated)
 - Proofpoint Emerging Threats compromised IPs – https://rules.emergingthreats.net/
 - FireHOL level 1 – https://github.com/firehol/blocklist-ipsets
+
+## IP to ASN table (downloaded only if you block networks by number, or use a list that does)
+From [iptoasn.com](https://iptoasn.com), in the public domain (PDDL 1.0).

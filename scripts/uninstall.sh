@@ -1,7 +1,7 @@
 #!/bin/bash
 # Removes Informant completely and restores unfiltered networking.
 #   sudo ./uninstall.sh          keep per-user connection history
-#   sudo ./uninstall.sh --purge  also delete history in every user's Library
+#   sudo ./uninstall.sh --purge  also delete history and preferences in every user's Library
 set -uo pipefail
 
 [ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
@@ -13,6 +13,7 @@ pkill -x Informant 2>/dev/null
 launchctl bootout system/com.informant.daemon 2>/dev/null
 
 # Flush the rules here too, so fail-closed rules are removed as well.
+pfctl -a com.apple/informant/apps -F rules 2>/dev/null
 pfctl -a com.apple/informant -F all 2>/dev/null
 # Release the pf token only if it is from this boot ("<token> <boot time>").
 if [ -f "$SUPPORT/pf.token" ]; then
@@ -31,6 +32,9 @@ rm -f /Library/Logs/informantd.log
 security authorizationdb remove com.informant.daemon.modify >/dev/null 2>&1
 
 if [ "${1:-}" = "--purge" ]; then
-    for home in /Users/*; do rm -rf "$home/Library/Application Support/Informant"; done
+    for home in /Users/*; do
+        rm -rf "$home/Library/Application Support/Informant"
+        rm -f "$home/Library/Preferences/com.informant.app.plist"
+    done
 fi
 echo "Informant removed. Networking is unfiltered."

@@ -4,7 +4,6 @@ import Foundation
 /// each one decodes into a typed, validated value.
 public enum IPC {
     public static let machServiceName = "com.informant.daemon"
-    public static let protocolVersion = 1
     public static let maxMessageSize = 8 * 1024 * 1024
     public static let authorizationRight = "com.informant.daemon.modify"
     /// Reply to an answer for a prompt that expired or was already settled.
@@ -22,6 +21,14 @@ public enum IPC {
         d.dateDecodingStrategy = .secondsSince1970
         return try d.decode(type, from: data)
     }
+
+    /// For data from outside. JSONDecoder can crash on a malformed key, so a
+    /// parser that reports every error checks the text first.
+    public static func decodeUntrusted<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        guard data.count <= maxMessageSize else { throw ValidationError("message too large") }
+        _ = try JSONSerialization.jsonObject(with: data)
+        return try decode(type, from: data)
+    }
 }
 
 public enum DaemonRequest: Codable, Sendable {
@@ -36,13 +43,26 @@ public enum DaemonRequest: Codable, Sendable {
     case revertFailClosed
     case setPanic(Bool)
     case refreshFeeds
+    /// Adds a list from a file or pasted text and turns it on.
+    case importList(name: String, text: String, allow: Bool)
+    /// The saved settings or rules, with the entries of lists from files.
+    case exportBackup(settings: Bool, rules: Bool)
+    case importBackup(Backup, replaceRules: Bool)
+    /// Traffic totals for the last `hours` hours.
+    case statistics(hours: Int)
+    case clearStatistics
+    /// Running totals by country, for the live map.
+    case liveTraffic
 
     /// Requests that weaken protection or change settings need admin approval.
     public var requiresAuthorization: Bool {
         switch self {
-        case .removeRule, .replaceRule, .updateSettings, .setPanic: return true
+        case .removeRule, .replaceRule, .updateSettings, .setPanic, .clearStatistics, .importList, .importBackup:
+            return true
         case .addRule(let r): return r.action == .allow
-        case .snapshot, .answerPrompt, .confirmFailClosed, .revertFailClosed, .refreshFeeds: return false
+        case .snapshot, .answerPrompt, .confirmFailClosed, .revertFailClosed, .refreshFeeds, .statistics, .liveTraffic,
+            .exportBackup:
+            return false
         }
     }
 }
@@ -51,6 +71,9 @@ public enum DaemonResponse: Codable, Sendable {
     case ok
     case error(String)
     case snapshot(DaemonSnapshot)
+    case statistics(StatsSummary)
+    case liveTraffic([String: PlaceTraffic])
+    case backup(Backup)
 }
 
 public struct DaemonStatus: Hashable, Codable, Sendable {

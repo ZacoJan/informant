@@ -3,6 +3,13 @@
     import InformantCore
     import Security
 
+    /// Runs `work` on the main thread even while a menu is open, when the main
+    /// dispatch queue can be held up until the menu closes.
+    func onMainRunLoop(_ work: @escaping () -> Void) {
+        RunLoop.main.perform(inModes: [.common], block: work)
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
     /// Talks to informantd over XPC and publishes its state to the UI.
     final class DaemonClient: NSObject, ObservableObject, ClientXPCProtocol {
         @Published private(set) var connected = false
@@ -17,7 +24,11 @@
         var onPrompt: ((PromptRequest) -> Void)?
         var onPromptResolved: ((UUID) -> Void)?
 
-        let history = HistoryStore()
+        let history: HistoryStore
+        /// Sample statistics for `--cli render`; nil in normal use.
+        var previewStatistics: StatsSummary?
+        /// Sample arrows for `--cli render`; nil in normal use.
+        var previewLanes: [LiveLanes.Lane]?
         private var connection: NSXPCConnection?
         private var authRef: AuthorizationRef?
         private let maxFlows = 5000
@@ -25,7 +36,9 @@
         /// that must not be sent back to the daemon.
         private var haveSnapshot = false
 
-        override init() {
+        /// A preview shows sample data and leaves the saved history alone.
+        init(preview: Bool = false) {
+            history = HistoryStore(inMemory: preview)
             super.init()
             AuthorizationCreate(nil, nil, [], &authRef)
         }
@@ -57,10 +70,12 @@
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self?.connect() }
                 }
             }
-            c.interruptionHandler = { [weak self] in DispatchQueue.main.async { self?.connected = false } }
+            // The daemon restarted and no longer knows this app, so connect again.
+            c.interruptionHandler = { [weak c] in c?.invalidate() }
             c.resume()
             connection = c
-            send(.snapshot(flowLimit: 2000)) { [weak self] resp in
+            // Quiet: the window already says when there is no connection.
+            send(.snapshot(flowLimit: 2000), quiet: true) { [weak self] resp in
                 guard let self = self, case .snapshot(let s) = resp else { return }
                 self.connected = true
                 self.haveSnapshot = true
@@ -71,6 +86,7 @@
                 self.history.record(s.flows)
                 let known = Set(self.prompts.map(\.id))
                 self.prompts = s.prompts
+                for id in known.subtracting(s.prompts.map(\.id)) { self.onPromptResolved?(id) }
                 for p in s.prompts where !known.contains(p.id) { self.onPrompt?(p) }
             }
         }
@@ -105,7 +121,8 @@
 
         // MARK: Requests
 
-        func send(_ req: DaemonRequest, completion: ((DaemonResponse) -> Void)? = nil) {
+        /// `quiet` leaves failures out of the window, for requests made in the background.
+        func send(_ req: DaemonRequest, quiet: Bool = false, completion: ((DaemonResponse) -> Void)? = nil) {
             var authData: Data? = nil
             if req.requiresAuthorization {
                 guard let ext = authorize() else {
@@ -116,17 +133,17 @@
             }
             guard let data = try? IPC.encode(req),
                 let proxy = connection?.remoteObjectProxyWithErrorHandler({ [weak self] err in
-                    DispatchQueue.main.async { self?.lastError = err.localizedDescription }
+                    DispatchQueue.main.async { if !quiet { self?.lastError = err.localizedDescription } }
                 }) as? DaemonXPCProtocol
             else {
-                lastError = "Not connected to informantd."
+                if !quiet { lastError = "Not connected to informantd." }
                 return
             }
             proxy.request(data, authorization: authData) { [weak self] reply in
                 let resp = (try? IPC.decode(DaemonResponse.self, from: reply)) ?? .error("bad reply")
                 DispatchQueue.main.async {
                     // Another answer already covered this prompt: nothing went wrong.
-                    if case .error(let msg) = resp, msg != IPC.promptNotPending { self?.lastError = msg }
+                    if case .error(let msg) = resp, msg != IPC.promptNotPending, !quiet { self?.lastError = msg }
                     completion?(resp)
                 }
             }
@@ -135,6 +152,24 @@
         func answer(_ p: PromptRequest, _ d: PromptDecision) {
             prompts.removeAll { $0.id == p.id }
             send(.answerPrompt(id: p.id, decision: d))
+        }
+
+        func statistics(hours: Int, completion: @escaping (StatsSummary) -> Void) {
+            if let s = previewStatistics { return completion(s) }
+            guard connected else { return }
+            send(.statistics(hours: hours)) { resp in
+                if case .statistics(let s) = resp { completion(s) }
+            }
+        }
+
+        func liveTraffic(completion: @escaping ([String: PlaceTraffic]) -> Void) {
+            guard connected, let data = try? IPC.encode(DaemonRequest.liveTraffic),
+                let proxy = connection?.remoteObjectProxyWithErrorHandler({ _ in }) as? DaemonXPCProtocol
+            else { return }
+            proxy.request(data, authorization: nil) { reply in
+                guard case .liveTraffic(let t)? = try? IPC.decode(DaemonResponse.self, from: reply) else { return }
+                onMainRunLoop { completion(t) }
+            }
         }
 
         func update(_ change: (inout Settings) -> Void) {

@@ -4,9 +4,12 @@
     import InformantCore
 
     // informant-feeds <https-url>
-    // Switches to `nobody`, enters a sandbox (outbound HTTPS only, no file
-    // writes), downloads one blocklist and prints its valid entries, then
-    // "# end <count>".
+    // informant-feeds networks <number,number,...>
+    //
+    // Switches to `nobody` and enters a sandbox (outbound HTTPS only, no file
+    // writes). The first form downloads one blocklist and prints its valid
+    // entries, then "# end <count>". The second downloads the routing table and
+    // prints the address ranges of those networks, then "# end <count>".
 
     func fail(_ msg: String) -> Never {
         print("error: \(msg)")
@@ -14,9 +17,45 @@
     }
 
     let args = CommandLine.arguments
-    guard args.count == 2, args[1].utf8.count <= 512, let url = URL(string: args[1]), url.scheme == "https",
-        url.host != nil, url.user == nil
-    else { fail("usage: informant-feeds https://...") }
+    let usage = "usage: informant-feeds https://... | networks <number,...>"
+    var networks: Set<UInt32>?
+    if args.count == 3, args[1] == "networks" {
+        let parts = args[2].split(separator: ",")
+        let numbers = parts.compactMap { ASN.parse(String($0)) }
+        guard !numbers.isEmpty, numbers.count == parts.count else { fail(usage) }
+        networks = Set(numbers)
+    } else if args.count != 2 {
+        fail(usage)
+    }
+    let address = networks == nil ? args[1] : FeedCatalog.networkTableURL
+    let maxBytes = networks == nil ? FeedCatalog.maxDownloadBytes : FeedCatalog.maxTableDownloadBytes
+    guard let url = try? ListSource.checkedURL(address) else { fail(usage) }
+
+    /// Where the name leads right now. A public name can point at a private address.
+    func leadsToPrivateAddress(_ url: URL) -> Bool {
+        guard let host = url.host else { return true }
+        let bare = host.hasPrefix("[") ? String(host.dropFirst().dropLast()) : host
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var list: UnsafeMutablePointer<addrinfo>?
+        // A name that does not resolve fails later, with a better message.
+        guard getaddrinfo(bare, "443", &hints, &list) == 0 else { return false }
+        defer { freeaddrinfo(list) }
+        var next = list
+        while let a = next {
+            var text = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let size = socklen_t(text.count)
+            guard getnameinfo(a.pointee.ai_addr, a.pointee.ai_addrlen, &text, size, nil, 0, NI_NUMERICHOST) == 0,
+                isPublicAddress(String(cString: text))
+            else { return true }
+            next = a.pointee.ai_next
+        }
+        return false
+    }
+
+    func isPublicAddress(_ text: String) -> Bool {
+        IPAddress(text.split(separator: "%").first.map(String.init) ?? "").map(ListSource.isPublic) ?? false
+    }
 
     if getuid() == 0 {
         guard inf_drop_privileges() == 0 else { fail("could not drop privileges") }
@@ -52,7 +91,10 @@
     let errLen = err.count
     guard inf_sandbox(profile, &err, errLen) == 0 else { fail("sandbox: \(String(cString: err))") }
 
+    let privateAddress = "the link leads to a private address"
+
     final class Downloader: NSObject, URLSessionDataDelegate {
+        private var redirects = 0
         var data = Data()
         var error: String?
         let done = DispatchSemaphore(value: 0)
@@ -65,27 +107,64 @@
                 error = "HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)"
                 return completionHandler(.cancel)
             }
-            if response.expectedContentLength > Int64(FeedCatalog.maxDownloadBytes) {
-                error = "feed larger than \(FeedCatalog.maxDownloadBytes) bytes"
+            // Asked for uncompressed data. Anything else could unpack to far more than it looks.
+            if let e = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased(), !e.isEmpty, e != "identity" {
+                error = "unexpected compression"
+                return completionHandler(.cancel)
+            }
+            if response.expectedContentLength > Int64(maxBytes) {
+                error = "feed larger than \(maxBytes) bytes"
                 return completionHandler(.cancel)
             }
             completionHandler(.allow)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-            data.append(chunk)
-            if data.count > FeedCatalog.maxDownloadBytes {
-                error = "feed larger than \(FeedCatalog.maxDownloadBytes) bytes"
-                dataTask.cancel()
+            guard error == nil else { return }
+            guard data.count + chunk.count <= maxBytes else {
+                error = "feed larger than \(maxBytes) bytes"
+                data = Data()
+                return dataTask.cancel()
             }
+            data.append(chunk)
         }
 
-        // Follow redirects only to HTTPS URLs.
+        // Certificates are checked as usual. Requests to sign in are refused.
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
+                return completionHandler(.performDefaultHandling, nil)
+            }
+            error = "the link needs a sign-in"
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+
+        // A redirect must pass the same checks as the link itself.
         func urlSession(
             _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
             newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
         ) {
-            completionHandler(request.url?.scheme == "https" ? request : nil)
+            redirects += 1
+            guard redirects <= 5, let next = request.url, (try? ListSource.checkedURL(next.absoluteString)) != nil,
+                !leadsToPrivateAddress(next)
+            else {
+                error = "the link redirects somewhere that is not allowed"
+                completionHandler(nil)
+                return task.cancel()
+            }
+            completionHandler(request)
+        }
+
+        // The name may have changed its address since it was checked, so check
+        // the one that was really used. Called before didCompleteWithError.
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics
+        ) {
+            for t in metrics.transactionMetrics where !t.isProxyConnection {
+                if let a = t.remoteAddress, !isPublicAddress(a) { error = privateAddress }
+            }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError e: Error?) {
@@ -96,20 +175,44 @@
 
     let config = URLSessionConfiguration.ephemeral
     config.timeoutIntervalForRequest = 30
-    config.timeoutIntervalForResource = 60
+    config.timeoutIntervalForResource = networks == nil ? 60 : 240
     config.httpCookieStorage = nil
     config.urlCache = nil
-    config.httpAdditionalHeaders = ["User-Agent": "Informant-feeds/1"]
+    config.urlCredentialStorage = nil
+    config.tlsMinimumSupportedProtocolVersion = .TLSv12
+    config.httpAdditionalHeaders = ["User-Agent": "Informant-feeds/1", "Accept-Encoding": "identity"]
+    if leadsToPrivateAddress(url) { fail(privateAddress) }
     let delegate = Downloader()
     let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     session.dataTask(with: url).resume()
-    delegate.done.wait()
+    if delegate.done.wait(timeout: .now() + config.timeoutIntervalForResource + 5) == .timedOut { fail("timed out") }
 
     if let e = delegate.error { fail(e) }
-    let parsed = FeedParser.parse(String(decoding: delegate.data, as: UTF8.self))
-    var out = PFCompiler.tableFile(parsed.entries)
-    if parsed.entries.isEmpty { out = "" }
-    out += "# end \(parsed.entries.count)\n"
+    var out: String
+    let count: Int
+    if let wanted = networks {
+        final class Scan { var table: ASNTableScanner; init(_ t: ASNTableScanner) { table = t } }
+        let scan = Scan(ASNTableScanner(wanted: wanted))
+        let size = delegate.data.withUnsafeBytes { raw in
+            inf_gunzip(
+                raw.bindMemory(to: UInt8.self).baseAddress, raw.count, FeedCatalog.maxTableBytes,
+                Unmanaged.passUnretained(scan).toOpaque()
+            ) { ctx, bytes, n in
+                Unmanaged<Scan>.fromOpaque(ctx!).takeUnretainedValue().table.consume(
+                    UnsafeBufferPointer(start: bytes, count: n))
+            }
+        }
+        guard size > 0 else { fail("the network table is damaged") }
+        let found = scan.table.finish()
+        guard scan.table.rows >= FeedCatalog.minTableRows else { fail("the network table is incomplete") }
+        out = ASNRanges.text(found)
+        count = ASNRanges.parse(out)?.values.reduce(0) { $0 + $1.cidrs.count } ?? -1
+    } else {
+        let parsed = FeedParser.read(delegate.data)
+        out = parsed.text
+        count = parsed.count
+    }
+    out += "# end \(count)\n"
     FileHandle.standardOutput.write(out.data(using: .utf8)!)
     exit(0)
 #else

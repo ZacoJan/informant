@@ -36,6 +36,8 @@ extension RuleTarget {
             return (c.network.description, "This address only")
         case .network(let c):
             return (c.rangeText, "\(c.sizeText) · \(c.description)")
+        case .any:
+            return ("Everything", "Every connection without a more specific rule")
         }
     }
 }
@@ -97,6 +99,11 @@ extension PromptRequest {
                     scope: .country, title: "All of \(countryName ?? code)",
                     detail: "Every address in this country. Blocking only.", blockOnly: true))
         }
+        out.append(
+            PromptChoice(
+                scope: .everything, title: "Everything \(app.displayName) connects to",
+                detail: "Only affects \(app.displayName). Rules for specific destinations still apply.",
+                blockOnly: false))
         return out
     }
 }

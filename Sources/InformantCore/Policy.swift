@@ -10,12 +10,48 @@ public struct PolicySnapshot: Sendable {
     public var allowRules: [(id: UUID, set: CIDRSet)] = []
     public var temporaryAllow = CIDRSet()
     public var blockRules: [(id: UUID, set: CIDRSet)] = []
+    /// The user's allow lists. They win over countries, networks and threat
+    /// feeds, but not over block rules.
+    public var allowLists: [(id: String, set: CIDRSet)] = []
     public var countries: [(code: String, set: CIDRSet)] = []
+    public var networks: [(asn: UInt32, set: CIDRSet)] = []
     public var feeds: [(id: String, set: CIDRSet)] = []
     public var vpnPorts: Set<PortRule> = []
     public var vpnInterfaces: [String] = []
+    /// Rules for one app only, by app identity. pf tables cannot express them:
+    /// the daemon applies them connection by connection (see `AppOverride`).
+    public var appRules: [String: [AppRule]] = [:]
+
+    public struct AppRule: Sendable {
+        public var rule: Rule
+        /// Addresses covered, including those a domain resolved to.
+        public var set: CIDRSet
+    }
 
     public init() {}
+
+    /// The verdict for one app's connection. A specific allow wins over a
+    /// specific block, and both win over a rule about everything. "Allow
+    /// everything" never opens blocklists: it only replaces the default.
+    public func evaluate(
+        app: String, hostname: String?, ip rawIP: IPAddress, port: UInt16, proto: TransportProtocol,
+        interface: String? = nil
+    ) -> Verdict {
+        let ip = rawIP.unmapped
+        let general = evaluate(ip: ip, port: port, proto: proto, interface: interface)
+        guard let rules = appRules[app], !panic, !ip.isLoopback else { return general }
+        func first(_ action: RuleAction, any: Bool) -> Verdict? {
+            rules.first {
+                $0.rule.action == action && ($0.rule.target == .any) == any
+                    && (any || $0.set.contains(ip) || $0.rule.matches(ip: ip, hostname: hostname))
+            }.map { Verdict(allowed: action == .allow, reason: .appRule($0.rule.id)) }
+        }
+        if let v = first(.allow, any: false) ?? first(.block, any: false) ?? first(.block, any: true) { return v }
+        if general.reason == .defaultAllow || general.reason == .defaultBlock, let v = first(.allow, any: true) {
+            return v
+        }
+        return general
+    }
 
     /// Ports always allowed out: DHCP (67, and 547 for IPv6) and NTP.
     public static func isEssentialPort(_ port: UInt16, proto: TransportProtocol, family: IPAddress.Family) -> Bool {
@@ -35,7 +71,9 @@ public struct PolicySnapshot: Sendable {
         for r in allowRules where r.set.contains(ip) { return Verdict(allowed: true, reason: .allowRule(r.id)) }
         if temporaryAllow.contains(ip) { return Verdict(allowed: true, reason: .temporaryAllow) }
         for r in blockRules where r.set.contains(ip) { return Verdict(allowed: false, reason: .blockRule(r.id)) }
+        for l in allowLists where l.set.contains(ip) { return Verdict(allowed: true, reason: .allowList(l.id)) }
         for c in countries where c.set.contains(ip) { return Verdict(allowed: false, reason: .country(c.code)) }
+        for n in networks where n.set.contains(ip) { return Verdict(allowed: false, reason: .network(n.asn)) }
         for f in feeds where f.set.contains(ip) { return Verdict(allowed: false, reason: .feed(f.id)) }
         switch enforcement {
         case .failOpen:
@@ -53,26 +91,58 @@ public struct PolicySnapshot: Sendable {
     public func tables() -> [String: [CIDR]] { tables(limit: .max).tables }
 
     /// Same, but keeps the total within `limit` by trimming threat feeds
-    /// first, then countries. Rules and essentials are always kept.
-    /// Also returns how many entries were dropped.
+    /// first, then countries, networks and allow lists. Rules and essentials are
+    /// always kept. Also returns how many entries were dropped.
     public func tables(limit: Int) -> (tables: [String: [CIDR]], dropped: Int) {
-        func merged(_ sets: [CIDRSet]) -> [CIDR] { sets.reduce(CIDRSet()) { $0.union($1) }.cidrs }
-        var t = [
+        let rules = ruleTables()
+        let lists = listTables(limit: max(0, limit - rules.values.reduce(0) { $0 + $1.count }))
+        return (rules.merging(lists.tables) { a, _ in a }, lists.dropped)
+    }
+
+    private static func merged(_ sets: [CIDRSet]) -> [CIDR] { sets.reduce(CIDRSet()) { $0.union($1) }.cidrs }
+
+    /// The tables for rules and essentials: small, and changed often.
+    public func ruleTables() -> [String: [CIDR]] {
+        [
             PFCompiler.Table.essential: essentials.cidrs,
-            PFCompiler.Table.allow: merged(allowRules.map(\.set) + [temporaryAllow]),
-            PFCompiler.Table.block: merged(blockRules.map(\.set)),
-            PFCompiler.Table.country: merged(countries.map(\.set)),
-            PFCompiler.Table.feeds: merged(feeds.map(\.set)),
+            PFCompiler.Table.allow: PolicySnapshot.merged(allowRules.map(\.set) + [temporaryAllow]),
+            PFCompiler.Table.block: PolicySnapshot.merged(blockRules.map(\.set)),
+        ]
+    }
+
+    /// The tables for allow lists, countries, networks and threat feeds: large, and rarely changed.
+    public func listTables(limit: Int) -> (tables: [String: [CIDR]], dropped: Int) {
+        var t = [
+            PFCompiler.Table.allowLists: PolicySnapshot.merged(allowLists.map(\.set)),
+            PFCompiler.Table.country: PolicySnapshot.merged(countries.map(\.set)),
+            PFCompiler.Table.networks: PolicySnapshot.merged(networks.map(\.set)),
+            PFCompiler.Table.feeds: PolicySnapshot.merged(feeds.map(\.set)),
         ]
         var dropped = 0
         var total = t.values.reduce(0) { $0 + $1.count }
-        for name in [PFCompiler.Table.feeds, PFCompiler.Table.country] where total > limit {
+        typealias T = PFCompiler.Table
+        for name in [T.feeds, T.country, T.networks, T.allowLists] where total > limit {
             let excess = min(total - limit, t[name]!.count)
             t[name]!.removeLast(excess)
             dropped += excess
             total -= excess
         }
         return (t, dropped)
+    }
+
+    /// What `listTables` depends on, for telling whether it changed.
+    public struct Lists: Equatable {
+        var allowLists: [CIDRSet]
+        var countries: [CIDRSet]
+        var networks: [CIDRSet]
+        var feeds: [CIDRSet]
+        var limit: Int
+    }
+
+    public func lists(limit: Int = 0) -> Lists {
+        Lists(
+            allowLists: allowLists.map(\.set), countries: countries.map(\.set), networks: networks.map(\.set),
+            feeds: feeds.map(\.set), limit: limit)
     }
 }
 
@@ -83,19 +153,22 @@ public struct PolicyInputs {
     /// DNS answers seen (address, hostname), used for domain rules.
     public var resolutions: [(IPAddress, String)]
     public var countrySets: [String: CIDRSet]
+    public var networkSets: [UInt32: CIDRSet]
     public var feedSets: [String: CIDRSet]
     public var temporaryAllow: [IPAddress]
     public var vpnInterfaces: [String]
 
     public init(
         config: Config, dynamicEssentials: [CIDR] = [], resolutions: [(IPAddress, String)] = [],
-        countrySets: [String: CIDRSet] = [:], feedSets: [String: CIDRSet] = [:],
+        countrySets: [String: CIDRSet] = [:], networkSets: [UInt32: CIDRSet] = [:],
+        feedSets: [String: CIDRSet] = [:],
         temporaryAllow: [IPAddress] = [], vpnInterfaces: [String] = []
     ) {
         self.config = config
         self.dynamicEssentials = dynamicEssentials
         self.resolutions = resolutions
         self.countrySets = countrySets
+        self.networkSets = networkSets
         self.feedSets = feedSets
         self.temporaryAllow = temporaryAllow
         self.vpnInterfaces = vpnInterfaces
@@ -112,6 +185,8 @@ public struct PolicyInputs {
 
         func set(for target: RuleTarget) -> CIDRSet {
             switch target {
+            case .any:
+                return CIDRSet()
             case .network(let c):
                 return CIDRSet([c])
             case .domain(let d):
@@ -119,13 +194,22 @@ public struct PolicyInputs {
                     resolutions.filter { Domain.matches(host: $0.1, domain: d) }.map { CIDR(host: $0.0.unmapped) })
             }
         }
-        for r in config.rules {
+        for r in config.effectiveRules {
             let cs = set(for: r.target)
+            if let app = r.appIdentity, r.isAppOnly || r.target == .any {
+                p.appRules[app, default: []].append(PolicySnapshot.AppRule(rule: r, set: cs))
+                continue
+            }
             if r.action == .allow { p.allowRules.append((r.id, cs)) } else { p.blockRules.append((r.id, cs)) }
         }
         p.temporaryAllow = CIDRSet(temporaryAllow.map { CIDR(host: $0.unmapped) })
         p.countries = s.blockedCountries.compactMap { code in countrySets[code].map { (code, $0) } }
-        p.feeds = s.enabledFeeds.compactMap { id in feedSets[id].map { (id, $0) } }
+        p.networks = s.blockedASNs.compactMap { n in networkSets[n].map { (n, $0) } }
+        let allowing = Set(s.customFeeds.filter(\.isAllowList).map(\.id))
+        for id in s.enabledFeeds {
+            guard let set = feedSets[id] else { continue }
+            if allowing.contains(id) { p.allowLists.append((id, set)) } else { p.feeds.append((id, set)) }
+        }
         p.vpnPorts = Set(s.vpnPresets.flatMap(\.ports))
         p.vpnInterfaces = s.allowVPNInterfaces ? vpnInterfaces.filter(PFCompiler.isValidInterfaceName) : []
         return p
@@ -136,14 +220,19 @@ public struct PolicyInputs {
 /// never free text.
 public enum PFCompiler {
     public static let anchor = "com.apple/informant"
+    /// Rules for single connections, checked before everything else.
+    public static let appAnchorName = "apps"
+    public static let appAnchor = anchor + "/" + appAnchorName
 
     public enum Table {
         public static let essential = "inf_essential"
         public static let allow = "inf_allow"
         public static let block = "inf_block"
+        public static let allowLists = "inf_allowlists"
         public static let country = "inf_country"
+        public static let networks = "inf_networks"
         public static let feeds = "inf_feeds"
-        public static let all = [essential, allow, block, country, feeds]
+        public static let all = [essential, allow, block, allowLists, country, networks, feeds]
     }
 
     public static func isValidInterfaceName(_ s: String) -> Bool {
@@ -176,6 +265,7 @@ public enum PFCompiler {
         out += [
             "pass quick on lo0 all no state",
             "pass quick inet6 proto icmp6 all no state",
+            "anchor \"\(appAnchorName)\"",
             "pass out quick inet proto udp from any port 68 to any port 67 no state",
             "pass out quick inet6 proto udp from any port 546 to any port 547 no state",
             "pass out quick proto udp to any port 123 no state",
@@ -184,9 +274,13 @@ public enum PFCompiler {
             "pass out quick to <\(Table.allow)> no state",
             "pass in quick from <\(Table.allow)> no state",
             "block drop out quick to <\(Table.block)>",
+            "pass out quick to <\(Table.allowLists)> no state",
+            "pass in quick from <\(Table.allowLists)> no state",
             "block drop out quick to <\(Table.country)>",
+            "block drop out quick to <\(Table.networks)>",
             "block drop out quick to <\(Table.feeds)>",
             "block drop in quick from <\(Table.country)>",
+            "block drop in quick from <\(Table.networks)>",
             "block drop in quick from <\(Table.feeds)>",
         ]
         if p.enforcement == .failClosed {

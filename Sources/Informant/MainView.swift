@@ -2,23 +2,54 @@
     import InformantCore
     import SwiftUI
 
+    enum MainTab: Hashable { case connections, map, statistics, rules, blocklists, settings }
+
     struct MainView: View {
         @ObservedObject var client: DaemonClient
+        @ObservedObject var prefs: Preferences
         let geo: GeoNames
 
         var body: some View {
             VStack(spacing: 0) {
                 StatusBanner(client: client)
-                TabView {
-                    ConnectionsView(client: client, geo: geo).tabItem { Text("Connections") }
-                    MapTab(client: client, geo: geo).tabItem { Text("Map") }
-                    RulesView(client: client).tabItem { Text("Rules") }
-                    BlocklistsView(client: client, geo: geo).tabItem { Text("Blocklists") }
-                    SettingsView(client: client).tabItem { Text("Settings") }
+                if prefs.showWelcome { WelcomeCard(client: client) { prefs.showWelcome = false } }
+                TabView(selection: $prefs.tab) {
+                    ConnectionsView(client: client, geo: geo).tabItem { Text("Connections") }.tag(MainTab.connections)
+                    MapTab(client: client, prefs: prefs, geo: geo).tabItem { Text("Map") }.tag(MainTab.map)
+                    StatisticsView(client: client, geo: geo).tabItem { Text("Statistics") }.tag(MainTab.statistics)
+                    RulesView(client: client).tabItem { Text("Rules") }.tag(MainTab.rules)
+                    BlocklistsView(client: client, geo: geo).tabItem { Text("Blocklists") }.tag(MainTab.blocklists)
+                    SettingsView(client: client, prefs: prefs).tabItem { Text("Settings") }.tag(MainTab.settings)
                 }
                 .padding(8)
             }
             .frame(minWidth: 820, minHeight: 520)
+        }
+    }
+
+    /// Shown once, after the first install.
+    struct WelcomeCard: View {
+        @ObservedObject var client: DaemonClient
+        let close: () -> Void
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Informant is running").font(.headline)
+                Text(
+                    "Nothing is blocked yet. You can open this window from the ◉ icon in the menu bar. Should Informant ask you when an app connects somewhere new? Expect a lot of questions on the first day. You can change this in Settings."
+                )
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Ask me", action: close)
+                    Button("Just watch for now") { client.update { $0.mode = .silent } }
+                    Text("Watching needs your password once, like every change that lowers protection.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12).background(Color.accentColor.opacity(0.12))
+            // Stays open if the password was not given.
+            .onChange(of: client.config.settings.mode) { if $0 == .silent { close() } }
         }
     }
 
@@ -28,7 +59,9 @@
         var body: some View {
             VStack(spacing: 0) {
                 if !client.connected {
-                    banner("Not connected to informantd. Is it installed? Run scripts/install.sh.", .red)
+                    banner(
+                        "Not connected to Informant's background service. Trying again… If this stays, install Informant again.",
+                        .red)
                 } else if client.config.panic {
                     banner("Panic mode: all filtering is off.", .orange)
                 } else if let err = client.status?.pfError {
@@ -52,8 +85,8 @@
     struct ConnectionsView: View {
         @ObservedObject var client: DaemonClient
         let geo: GeoNames
-        @State private var filter = ""
-        @State private var onlyBlocked = false
+        @ViewState private var filter = ""
+        @ViewState private var onlyBlocked = false
 
         private var rows: [FlowEvent] {
             let f = filter.lowercased()
@@ -71,56 +104,72 @@
                     Toggle("Blocked only", isOn: $onlyBlocked)
                     Text("\(rows.count) shown").font(.caption).foregroundColor(.secondary)
                 }
-                List(rows.prefix(1000)) { e in
-                    HStack(spacing: 8) {
-                        Circle().fill(e.verdict.allowed ? Color.green : Color.red).frame(width: 8, height: 8)
-                        Text(e.app.displayName).frame(width: 150, alignment: .leading).lineLimit(1)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(e.hostname ?? e.remote.description).lineLimit(1).truncationMode(.middle)
-                            Text(verbatim: "\(e.remote.description):\(e.remotePort) \(e.proto.rawValue.uppercased())")
-                                .font(.caption).foregroundColor(.secondary)
-                        }
-                        Spacer()
-                        Text(e.country.map { geo.name($0) } ?? "—").font(.caption).frame(
-                            width: 110, alignment: .trailing)
-                        Text(e.verdict.reason.label).font(.caption).foregroundColor(.secondary).frame(
-                            width: 160, alignment: .trailing)
-                        Text(e.state.rawValue).font(.caption).frame(width: 80, alignment: .trailing)
-                    }
-                    .contextMenu {
-                        Button("Block \(e.hostname ?? e.remote.description)") {
-                            let target: RuleTarget = e.hostname.map { .domain($0) } ?? .network(CIDR(host: e.remote))
-                            client.send(
-                                .addRule(
-                                    Rule(
-                                        action: .block, target: target, appIdentity: e.app.identity,
-                                        appName: e.app.displayName)))
-                        }
-                        Button("Block IP \(e.remote.description)") {
-                            client.send(
-                                .addRule(
-                                    Rule(
-                                        action: .block, target: .network(CIDR(host: e.remote)),
-                                        appIdentity: e.app.identity, appName: e.app.displayName)))
-                        }
-                        Button("Allow \(e.hostname ?? e.remote.description)") {
-                            let target: RuleTarget = e.hostname.map { .domain($0) } ?? .network(CIDR(host: e.remote))
-                            client.send(
-                                .addRule(
-                                    Rule(
-                                        action: .allow, target: target, appIdentity: e.app.identity,
-                                        appName: e.app.displayName)))
+                // The titles are part of the list, so they line up with it, and
+                // stay on top while it scrolls.
+                ScrollView {
+                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                        Section(header: titles) {
+                            ForEach(rows.prefix(1000)) { e in
+                                row(e)
+                                Divider()
+                            }
                         }
                     }
                 }
             }
+        }
+
+        private var titles: some View {
+            VStack(spacing: 0) {
+                columns(
+                    dot: Color.clear, app: Text("App"), destination: Text("Destination"), country: Text("Country"),
+                    reason: Text("Why"), state: Text("Status")
+                )
+                .font(.headline).padding(.vertical, 6)
+                Divider()
+            }
+            .background(Color(NSColor.windowBackgroundColor))
+        }
+
+        private func row(_ e: FlowEvent) -> some View {
+            columns(
+                dot: Circle().fill(e.verdict.allowed ? Color.green : Color.red)
+                    .help(e.verdict.allowed ? "Allowed" : "Blocked"),
+                app: Text(e.app.displayName),
+                destination: VStack(alignment: .leading, spacing: 1) {
+                    Text(e.hostname ?? e.remote.description).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: "\(e.remote.description):\(e.remotePort) \(e.proto.rawValue.uppercased())")
+                        .font(.caption).foregroundColor(.secondary)
+                },
+                country: Text(e.country.map { geo.name($0) } ?? "—").font(.caption),
+                reason: Text(e.verdict.reason.label).font(.caption).foregroundColor(.secondary),
+                state: Text(e.state.rawValue.capitalized).font(.caption)
+            )
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .contextMenu { ConnectionMenu(client: client, flow: e) }
+        }
+
+        /// One layout for the titles and every row.
+        private func columns<D: View, V: View>(
+            dot: D, app: Text, destination: V, country: Text, reason: Text, state: Text
+        ) -> some View {
+            HStack(spacing: 8) {
+                dot.frame(width: 8, height: 8)
+                app.lineLimit(1).frame(width: 150, alignment: .leading)
+                destination.frame(maxWidth: .infinity, alignment: .leading)
+                country.lineLimit(1).frame(width: 120, alignment: .leading)
+                reason.lineLimit(1).frame(width: 170, alignment: .leading)
+                state.lineLimit(1).frame(width: 80, alignment: .leading)
+            }
+            .padding(.horizontal, 8)
         }
     }
 
     struct BlocklistsView: View {
         @ObservedObject var client: DaemonClient
         let geo: GeoNames
-        @State private var countryFilter = ""
+        @ViewState private var countryFilter = ""
 
         var body: some View {
             HStack(alignment: .top, spacing: 16) {
@@ -131,12 +180,10 @@
                     )
                     .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button("Block Russia + North Korea") {
-                            setCountries(Set(client.config.settings.blockedCountries).union(["RU", "KP"]))
-                        }
-                        Button("Clear") { setCountries([]) }
+                        TextField("Search countries", text: $countryFilter)
+                        Button("Unblock all") { setCountries([]) }
+                            .disabled(client.config.settings.blockedCountries.isEmpty)
                     }
-                    TextField("Search countries", text: $countryFilter)
                     List(
                         geo.allCodes.filter {
                             countryFilter.isEmpty || geo.name($0).lowercased().contains(countryFilter.lowercased())
@@ -156,112 +203,126 @@
                         Text("\(n) network ranges loaded").font(.caption)
                     }
                 }
-                VStack(alignment: .leading) {
-                    Text("Threat feeds").font(.headline)
-                    Text(
-                        "Off by default. When enabled, Informant downloads these public lists every 12 hours through a sandboxed, unprivileged helper. This is the only network traffic Informant itself makes."
-                    )
-                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                    List(client.config.settings.allFeeds) { feed in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Toggle(
-                                feed.name,
-                                isOn: Binding(
-                                    get: { client.config.settings.enabledFeeds.contains(feed.id) },
-                                    set: { on in
-                                        client.update { s in
-                                            if on {
-                                                s.enabledFeeds.append(feed.id)
-                                            } else {
-                                                s.enabledFeeds.removeAll { $0 == feed.id }
-                                            }
-                                        }
-                                    }))
-                            Text(feed.info).font(.caption).foregroundColor(.secondary)
-                            if let st = client.feeds.first(where: { $0.id == feed.id }) {
-                                Text(feedLine(st)).font(.caption2).foregroundColor(
-                                    st.error == nil ? .secondary : .orange)
-                            }
-                        }
-                    }
-                    Button("Update enabled feeds now") { client.send(.refreshFeeds) }
-                }
+                ThreatListsView(client: client)
             }
         }
 
         private func setCountries(_ s: Set<String>) { client.update { $0.blockedCountries = s.sorted() } }
-
-        private func feedLine(_ s: FeedStatus) -> String {
-            var parts = ["\(s.entries) entries"]
-            if let d = s.lastUpdated {
-                parts.append("updated " + DateFormatter.localizedString(from: d, dateStyle: .short, timeStyle: .short))
-            }
-            if let e = s.error { parts.append(e) }
-            return parts.joined(separator: " · ")
-        }
     }
 
     struct SettingsView: View {
         @ObservedObject var client: DaemonClient
+        @ObservedObject var prefs: Preferences
 
         var body: some View {
             let s = client.config.settings
-            Form {
-                Section(header: Text("Mode").font(.headline)) {
-                    Picker(
-                        "When an app makes a new connection",
-                        selection: Binding(get: { s.mode }, set: { m in client.update { $0.mode = m } })
-                    ) {
-                        Text("Ask me").tag(PromptMode.ask)
-                        Text("Don't ask (monitor only)").tag(PromptMode.silent)
+            ScrollView {
+                Form {
+                    Section(header: Text("Appearance").font(.headline)) {
+                        Picker("Theme", selection: $prefs.theme) {
+                            Text("Same as macOS").tag(AppTheme.system)
+                            Text("Light").tag(AppTheme.light)
+                            Text("Dark").tag(AppTheme.dark)
+                        }
+                        .pickerStyle(SegmentedPickerStyle()).frame(maxWidth: 360)
                     }
-                    Picker(
-                        "Enforcement",
-                        selection: Binding(get: { s.enforcement }, set: { e in client.update { $0.enforcement = e } })
-                    ) {
-                        Text("Fail-open: block only what I block (default)").tag(Enforcement.failOpen)
-                        Text("Fail-closed: block everything not allowed").tag(Enforcement.failClosed)
+                    Section(header: Text("Mode").font(.headline)) {
+                        Picker(
+                            "When an app makes a new connection",
+                            selection: Binding(get: { s.mode }, set: { m in client.update { $0.mode = m } })
+                        ) {
+                            Text("Ask me").tag(PromptMode.ask)
+                            Text("Don't ask (monitor only)").tag(PromptMode.silent)
+                        }
+                        Picker(
+                            "Enforcement",
+                            selection: Binding(
+                                get: { s.enforcement }, set: { e in client.update { $0.enforcement = e } })
+                        ) {
+                            Text("Fail-open: block only what I block (default)").tag(Enforcement.failOpen)
+                            Text("Fail-closed: block everything not allowed").tag(Enforcement.failClosed)
+                        }
+                        Picker(
+                            "When you allow a destination, open it for",
+                            selection: Binding(
+                                get: { s.approvalsPerApp }, set: { v in client.update { $0.approvalsPerApp = v } })
+                        ) {
+                            Text("Every app (default)").tag(false)
+                            Text("Only the app that asked").tag(true)
+                        }
+                        Text(strictness(s)).font(.caption).foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                }
-                Section(header: Text("Never block").font(.headline)) {
-                    Toggle(
-                        "Private networks (LAN, Tailscale 100.64/10, IPv6 ULA)",
-                        isOn: Binding(
-                            get: { s.allowPrivateNetworks }, set: { v in client.update { $0.allowPrivateNetworks = v } }
-                        ))
-                    ForEach(VPNPreset.allCases, id: \.self) { p in
-                        Toggle(
-                            "VPN: \(p.title)",
-                            isOn: Binding(
-                                get: { s.vpnPresets.contains(p) },
-                                set: { on in
-                                    client.update { st in
-                                        if on { st.vpnPresets.append(p) } else { st.vpnPresets.removeAll { $0 == p } }
-                                    }
-                                }))
-                    }
-                    Toggle(
-                        "Everything inside VPN tunnels (utun/ipsec) in fail-closed mode",
-                        isOn: Binding(
-                            get: { s.allowVPNInterfaces }, set: { v in client.update { $0.allowVPNInterfaces = v } }))
-                }
-                Section(header: Text("Status").font(.headline)) {
-                    if let st = client.status {
+                    Section(header: Text("Never block").font(.headline)) {
                         Text(
-                            "Daemon \(st.version) · monitor: \(st.monitor) · pf: \(st.pfActive ? "active" : "inactive")"
+                            "All off by default. Turn on what you use, especially a VPN before you choose fail-closed. Your router, DNS servers and the network you are on always stay reachable."
                         )
-                        Text("DNS name capture: \(st.dnsHelperRunning ? "running" : "not running")")
-                        if st.droppedEvents > 0 { Text("Dropped events: \(st.droppedEvents)") }
+                        .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Toggle(
+                            "Private networks (LAN, Tailscale 100.64/10, IPv6 ULA)",
+                            isOn: Binding(
+                                get: { s.allowPrivateNetworks },
+                                set: { v in client.update { $0.allowPrivateNetworks = v } }
+                            ))
+                        ForEach(VPNPreset.allCases, id: \.self) { p in
+                            Toggle(
+                                "VPN: \(p.title)",
+                                isOn: Binding(
+                                    get: { s.vpnPresets.contains(p) },
+                                    set: { on in
+                                        client.update { st in
+                                            if on {
+                                                st.vpnPresets.append(p)
+                                            } else {
+                                                st.vpnPresets.removeAll { $0 == p }
+                                            }
+                                        }
+                                    }))
+                        }
+                        Toggle(
+                            "Everything inside VPN tunnels (utun/ipsec) in fail-closed mode",
+                            isOn: Binding(
+                                get: { s.allowVPNInterfaces }, set: { v in client.update { $0.allowVPNInterfaces = v } }
+                            ))
                     }
-                    HStack {
-                        Button("Uninstall Informant…") { uninstall() }
-                        Button("Clear local history") { client.history.clear() }
-                        Text("History stays on this Mac and is deleted after 7 days.").font(.caption).foregroundColor(
-                            .secondary)
+                    Section(header: Text("Export and import").font(.headline)) {
+                        BackupView(client: client, prefs: prefs)
+                    }
+                    Section(header: Text("Status").font(.headline)) {
+                        if let st = client.status {
+                            Text(
+                                "Daemon \(st.version) · monitor: \(st.monitor) · pf: \(st.pfActive ? "active" : "inactive")"
+                            )
+                            Text("DNS name capture: \(st.dnsHelperRunning ? "running" : "not running")")
+                            if st.droppedEvents > 0 { Text("Dropped events: \(st.droppedEvents)") }
+                        }
+                        HStack {
+                            Button("Uninstall Informant…") { uninstall() }
+                            Button("Clear history and statistics") {
+                                client.history.clear()
+                                client.send(.clearStatistics)
+                            }
+                            Text("Both stay on this Mac. History is kept for 7 days, statistics for 30.").font(.caption)
+                                .foregroundColor(
+                                    .secondary)
+                        }
                     }
                 }
+                .padding().frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding()
+        }
+
+        private func strictness(_ s: InformantCore.Settings) -> String {
+            switch (s.approvalsPerApp, s.enforcement) {
+            case (false, _):
+                return "Once one app is allowed, others can use the same destination without asking."
+            case (true, .failOpen):
+                return
+                    "Each app is asked about separately, but connects while you decide. For strict mode, choose fail-closed too."
+            case (true, .failClosed):
+                return
+                    "Strict mode: nothing gets out until you allow it for that app. New connections can take about a second longer, even for allowed apps."
+            }
         }
 
         /// Runs the root-owned uninstaller after the standard macOS admin prompt.

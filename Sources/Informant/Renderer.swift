@@ -16,32 +16,45 @@
                 FileHandle.standardError.write(Data("render: world map resource missing\n".utf8))
                 return 1
             }
-            let client = DaemonClient()
+            let client = DaemonClient(preview: true)
             let sample = Sample()
             client.loadPreview(
                 status: sample.status, config: sample.config, flows: sample.flows,
                 prompts: [sample.prompt], feeds: sample.feeds)
-            client.history.clear()
             client.history.record(sample.flows)
-            let offline = DaemonClient()
+            client.previewStatistics = sample.statistics
+            client.previewLanes = sample.lanes
+            let prefs = Preferences(store: nil)
+            prefs.homeCountry = "AU"
+            let countryPrefs = Preferences(store: nil)
+            countryPrefs.homeCountry = "AU"
+            countryPrefs.mapColors.mode = .country
+            let offline = DaemonClient(preview: true)
             offline.loadPreview(status: nil, config: Config(), flows: [], prompts: [], feeds: [], connected: false)
 
             let screens: [(String, AnyView, NSSize)] = [
-                ("main-connections", AnyView(MainView(client: client, geo: geo)), NSSize(width: 1000, height: 640)),
+                (
+                    "main-connections", AnyView(MainView(client: client, prefs: prefs, geo: geo)),
+                    NSSize(width: 1000, height: 640)
+                ),
                 (
                     "connections", AnyView(ConnectionsView(client: client, geo: geo).padding()),
                     NSSize(width: 1000, height: 560)
                 ),
                 (
-                    "map", AnyView(MapTab(client: client, geo: geo, initialSelection: "US")),
+                    "map", AnyView(MapTab(client: client, prefs: prefs, geo: geo, initialSelection: "US")),
                     NSSize(width: 1000, height: 560)
+                ),
+                (
+                    "statistics", AnyView(StatisticsView(client: client, geo: geo)),
+                    NSSize(width: 1000, height: 900)
                 ),
                 ("rules", AnyView(RulesView(client: client).padding()), NSSize(width: 1000, height: 400)),
                 (
                     "blocklists", AnyView(BlocklistsView(client: client, geo: geo).padding()),
                     NSSize(width: 1000, height: 560)
                 ),
-                ("settings", AnyView(SettingsView(client: client)), NSSize(width: 1000, height: 640)),
+                ("settings", AnyView(SettingsView(client: client, prefs: prefs)), NSSize(width: 1000, height: 900)),
                 (
                     "prompt",
                     AnyView(
@@ -53,23 +66,50 @@
                     AnyView(PromptView(prompt: sample.heldPrompt, countryName: nil, queued: 0, armDelay: 0) { _ in }),
                     NSSize(width: 440, height: 300)
                 ),
-                ("disconnected", AnyView(MainView(client: offline, geo: geo)), NSSize(width: 1000, height: 640)),
+                (
+                    "disconnected", AnyView(MainView(client: offline, prefs: prefs, geo: geo)),
+                    NSSize(width: 1000, height: 640)
+                ),
             ]
             var banners = Sample().config
             banners.panic = true
-            let panicClient = DaemonClient()
+            let panicClient = DaemonClient(preview: true)
             panicClient.loadPreview(
                 status: sample.status, config: banners, flows: sample.flows, prompts: [], feeds: sample.feeds)
             panicClient.lastError = "Administrator authorization was not granted."
-            let pfErrorClient = DaemonClient()
+            let strictClient = DaemonClient(preview: true)
+            var strict = sample.config
+            strict.settings.enforcement = .failClosed
+            strict.settings.approvalsPerApp = true
+            strictClient.loadPreview(status: sample.status, config: strict, flows: [], prompts: [], feeds: [])
+            let pfErrorClient = DaemonClient(preview: true)
             var broken = sample.status
             broken.pfError =
                 "pf main ruleset was replaced by other software; blocking is unavailable (monitoring still works)"
             pfErrorClient.loadPreview(status: broken, config: sample.config, flows: [], prompts: [], feeds: [])
             let extra: [(String, AnyView, NSSize)] = [
                 ("banner-panic", AnyView(StatusBanner(client: panicClient)), NSSize(width: 1000, height: 90)),
+                (
+                    "settings-strict", AnyView(SettingsView(client: strictClient, prefs: prefs)),
+                    NSSize(width: 1000, height: 900)
+                ),
+                ("welcome", AnyView(WelcomeCard(client: client) {}), NSSize(width: 1000, height: 130)),
                 ("banner-pf-error", AnyView(StatusBanner(client: pfErrorClient)), NSSize(width: 1000, height: 50)),
-                ("map-no-selection", AnyView(MapTab(client: client, geo: geo)), NSSize(width: 1000, height: 560)),
+                (
+                    "map-no-selection",
+                    AnyView(MapTab(client: client, prefs: prefs, geo: geo, initialPanel: nil)),
+                    NSSize(width: 1000, height: 560)
+                ),
+                (
+                    "map-country-colours",
+                    AnyView(MapTab(client: client, prefs: countryPrefs, geo: geo, initialPanel: .options)),
+                    NSSize(width: 1000, height: 640)
+                ),
+                (
+                    "map-connections",
+                    AnyView(MapTab(client: client, prefs: prefs, geo: geo)),
+                    NSSize(width: 1000, height: 640)
+                ),
             ]
             let queue = PromptQueue()
             for p in sample.queue { queue.add(p) }
@@ -82,8 +122,21 @@
             let apps = [
                 (identity: Sample.curl.identity, name: "curl"), (identity: Sample.slack.identity, name: "Slack"),
             ]
-            let header = MenuHeaderView(map: geo.map) {}
-            header.update(client: client, counts: sample.counts)
+            var appDraft = RuleDraft()
+            appDraft.kind = .everything
+            appDraft.app = Sample.slack.identity
+            var backup = Backup()
+            backup.settings = strictClient.config.settings
+            backup.rules = sample.config.rules
+            let pending = PendingImport(file: "Informant everything.json", backup: backup)
+            let listPrefs = Preferences(store: nil)
+            listPrefs.popoverConnections = true
+            func popover(_ p: Preferences) -> (AnyView, NSSize) {
+                (
+                    AnyView(MapPopover(client: client, prefs: p, geo: geo, openMap: {}, showOptions: {})),
+                    MapPopover.size(connections: p.popoverConnections)
+                )
+            }
             let more: [(String, AnyView, NSSize)] = [
                 ("prompt-list", AnyView(center), NSSize(width: 460, height: 560)),
                 (
@@ -95,7 +148,18 @@
                     AnyView(RuleEditor(draft: RuleDraft(), apps: apps, save: { _, _ in }, cancel: {})),
                     NSSize(width: 520, height: 380)
                 ),
-                ("menu-header", AnyView(ViewWrapper(view: header)), NSSize(width: 400, height: 128)),
+                (
+                    "rule-editor-app",
+                    AnyView(RuleEditor(draft: appDraft, apps: apps, save: { _, _ in }, cancel: {})),
+                    NSSize(width: 520, height: 380)
+                ),
+                ("add-list", AnyView(AddListSheet(client: client) {}), NSSize(width: 520, height: 420)),
+                (
+                    "import", AnyView(ImportSheet(client: client, prefs: prefs, pending: pending) {}),
+                    NSSize(width: 500, height: 420)
+                ),
+                ("menu-map", popover(prefs).0, popover(prefs).1),
+                ("menu-map-connections", popover(listPrefs).0, popover(listPrefs).1),
             ]
             let allScreens = screens + extra + more
             var failures = 0
@@ -118,10 +182,9 @@
                 if !renderView(view, to: "\(dir)/\(name).png") { failures += 1 }
             }
             // Menus cannot be drawn offscreen, so save the status menu as text.
-            let delegate = AppDelegate(client: client)
-            let menu = NSMenu()
-            delegate.menuNeedsUpdate(menu)
-            let items = menu.items.map { $0.isSeparatorItem ? "----" : ($0.state == .on ? "[x] " : "    ") + $0.title }
+            let items = AppDelegate(client: client).optionsMenu().items.map {
+                $0.isSeparatorItem ? "----" : ($0.state == .on ? "[x] " : "    ") + $0.title
+            }
             try? items.joined(separator: "\n").write(
                 toFile: "\(dir)/status-menu.txt", atomically: true, encoding: .utf8)
             print("rendered \(allScreens.count * 2 + 2 - failures) screens to \(dir)")
@@ -161,27 +224,25 @@
             return FileManager.default.createFile(atPath: path, contents: png)
         }
 
-        /// Hosts an AppKit view in a SwiftUI screen.
-        struct ViewWrapper: NSViewRepresentable {
-            let view: NSView
-            func makeNSView(context: Context) -> NSView { view }
-            func updateNSView(_ v: NSView, context: Context) {}
-        }
-
         /// Sample data covering every visual state.
         struct Sample {
             let status = DaemonStatus(
-                version: "0.2.0", monitor: "NetworkStatistics", pfActive: true, pfError: nil,
+                version: "0.1.0", monitor: "NetworkStatistics", pfActive: true, pfError: nil,
                 failClosedRevertDeadline: nil, dnsHelperRunning: true, droppedEvents: 0,
                 countryEntries: 14_210, feedEntries: 1_342, dnsNames: 812)
             var config: Config {
                 var c = Config()
                 c.settings.blockedCountries = ["KP", "RU"]
-                c.settings.enabledFeeds = ["feodo", "spamhaus-drop"]
                 c.rules = [
                     Rule(
                         action: .block, target: .domain("doubleclick.net"), appIdentity: "apple:com.apple.Safari",
                         created: Date(timeIntervalSince1970: 1_765_000_000)),
+                    Rule(
+                        action: .block, target: .any, appIdentity: Sample.slack.identity, appName: "Slack",
+                        appOnly: true, created: Date(timeIntervalSince1970: 1_765_000_000)),
+                    Rule(
+                        action: .allow, target: .network(CIDR("10.0.0.1")!), appIdentity: Sample.slack.identity,
+                        appName: "Slack", appOnly: true, created: Date(timeIntervalSince1970: 1_765_000_001)),
                     Rule(
                         action: .allow, target: .domain("github.com"),
                         created: Date(timeIntervalSince1970: 1_765_100_000)),
@@ -189,9 +250,19 @@
                         action: .block, target: .network(CIDR("203.0.113.0/24")!),
                         created: Date(timeIntervalSince1970: 1_765_200_000)),
                 ]
+                c.settings.enabledFeeds = ["c2intel", "spamhaus-asndrop", "spamhaus-drop"]
+                c.settings.blockedASNs = [64495]
                 return c
             }
             let feeds = [
+                FeedStatus(
+                    id: "c2intel", lastUpdated: Date(timeIntervalSince1970: 1_765_800_000), entries: 204, error: nil),
+                FeedStatus(
+                    id: "spamhaus-asndrop", lastUpdated: Date(timeIntervalSince1970: 1_765_800_000), entries: 497,
+                    error: nil, networks: 497),
+                FeedStatus(
+                    id: "AS64495", lastUpdated: Date(timeIntervalSince1970: 1_765_800_000), entries: 12, error: nil,
+                    name: "EXAMPLE-AS Example Hosting"),
                 FeedStatus(
                     id: "feodo", lastUpdated: Date(timeIntervalSince1970: 1_765_800_000), entries: 342, error: nil),
                 FeedStatus(
@@ -276,6 +347,47 @@
                 }
             }
 
+            /// A week of made-up traffic with a daytime peak.
+            var statistics: StatsSummary {
+                var s = TrafficStats()
+                let rows: [(AppInfo, String, UInt16, TransportProtocol, UInt64)] = [
+                    (Sample.safari, "US", 443, .tcp, 900), (Sample.safari, "US", 443, .udp, 420),
+                    (Sample.slack, "DE", 443, .tcp, 260), (Sample.curl, "NL", 80, .tcp, 90),
+                    (Sample.slack, "JP", 3478, .udp, 70), (Sample.curl, "LAN", 22, .tcp, 40),
+                    (Sample.safari, "BR", 443, .tcp, 25), (Sample.safari, "FR", 443, .tcp, 18),
+                    (Sample.slack, "GB", 443, .tcp, 12), (Sample.curl, "AU", 53, .udp, 3),
+                ]
+                let start = Calendar.current.startOfDay(for: Date())
+                for h in 0..<168 {
+                    let busy = UInt64(
+                        [1, 1, 1, 1, 1, 2, 4, 9, 14, 18, 20, 17, 13, 16, 19, 21, 18, 14, 11, 12, 15, 9, 4, 2][h % 24])
+                    for r in rows {
+                        s.record(
+                            app: r.0, place: r.1, port: r.2, proto: r.3,
+                            TrafficCounter(
+                                connections: Int(busy), blocked: r.1 == "AU" ? 1 : 0, bytesIn: r.4 * busy * 9_000,
+                                bytesOut: r.4 * busy * 800),
+                            at: start.addingTimeInterval(Double(h - 144) * 3600))
+                    }
+                }
+                return s.summary(hours: 168)
+            }
+
+            /// Arrows caught in flight.
+            var lanes: [LiveLanes.Lane] {
+                let rows: [(String, TrafficDirection, Bool, Double, Double?)] = [
+                    ("US", .inbound, false, 7, 0.55), ("US", .outbound, false, 3, 0.35),
+                    ("DE", .inbound, false, 4, 0.8), ("JP", .outbound, false, 2, 0.6),
+                    ("CN", .inbound, false, 3, 0.4), ("CN", .outbound, false, 5, 0.7),
+                    ("BR", .inbound, false, 2, nil), ("RU", .outbound, true, 2.5, 0.9),
+                ]
+                return rows.map {
+                    LiveLanes.Lane(
+                        key: LiveLanes.Key(country: $0.0, direction: $0.1, blocked: $0.2), width: $0.3, opacity: 1,
+                        progress: $0.4)
+                }
+            }
+
             /// Several waiting prompts from two apps, for the list view.
             var queue: [PromptRequest] {
                 [prompt, heldPrompt]
@@ -290,10 +402,6 @@
                             hostname: "edgeapi.slack.com", country: "DE", held: false)
                     ]
             }
-
-            let counts: [String: (allowed: Int, blocked: Int)] = [
-                "US": (40, 2), "DE": (12, 0), "NL": (6, 1), "RU": (0, 3), "JP": (4, 0), "BR": (3, 0), "AU": (2, 0),
-            ]
 
             let prompt = PromptRequest(
                 app: Sample.curl, remote: IPAddress("185.199.108.133")!, remotePort: 443, proto: .tcp,

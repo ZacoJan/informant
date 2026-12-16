@@ -10,6 +10,9 @@
     ///   status                                 daemon status as JSON
     ///   snapshot [flows]                       full snapshot as JSON
     ///   request '<DaemonRequest JSON>'         send one request, print the response
+    ///   statistics [hours]                     traffic totals by app, country, kind and hour
+    ///   import <file> [name]                   block the addresses and networks in a file
+    ///   import-allow <file> [name]             allow them for every app instead
     ///   answer-prompt <match> '<decision>' [s] wait up to s seconds for a prompt whose host
     ///                                          contains, or IP equals, one of the comma-separated
     ///                                          <match> values, then answer it
@@ -32,6 +35,32 @@
                 }
                 guard case .snapshot(let s) = resp else { return print(resp) }
                 return cmd == "status" ? printJSON(s.status) : printJSON(s)
+            case "statistics":
+                let hours = args.count > 1 ? Int(args[1]) ?? 24 : 24
+                guard let resp = Connection().send(.statistics(hours: hours)) else {
+                    return fail("no reply from informantd")
+                }
+                return print(resp)
+            case "import", "import-allow":
+                guard args.count == 2 || args.count == 3 else { return usage() }
+                let data: Data
+                do { data = try ListSource.readFile(args[1]) } catch { return fail("\(args[1]): \(error)") }
+                let list = FeedParser.read(data)
+                guard list.count > 0 else { return fail("no IP addresses or network numbers found") }
+                let name =
+                    args.count > 2
+                    ? args[2] : ((args[1] as NSString).lastPathComponent as NSString).deletingPathExtension
+                guard
+                    let resp = Connection().send(.importList(name: name, text: list.text, allow: cmd == "import-allow"))
+                else {
+                    return fail("no reply from informantd")
+                }
+                if case .ok = resp {
+                    Swift.print(
+                        "\(list.entries.count) addresses or ranges, \(list.asns.count) networks, \(list.rejected) not used"
+                    )
+                }
+                return print(resp)
             case "request":
                 guard args.count == 2, let req = try? IPC.decode(DaemonRequest.self, from: Data(args[1].utf8)) else {
                     return fail("request must be a JSON-encoded DaemonRequest")
@@ -121,6 +150,12 @@
                 return 1
             case .snapshot(let s):
                 return printJSON(s)
+            case .statistics(let s):
+                return printJSON(s)
+            case .liveTraffic(let t):
+                return printJSON(t)
+            case .backup(let b):
+                return printJSON(b)
             }
         }
 
@@ -131,7 +166,7 @@
 
         private static func usage() -> Int32 {
             fail(
-                "usage: Informant --cli status | snapshot [n] | request <json> | answer-prompt <match> <json> [s] | render <dir>"
+                "usage: Informant --cli status | snapshot [n] | statistics [hours] | import[-allow] <file> [name] | request <json> | answer-prompt <match> <json> [s] | render <dir>"
             )
         }
 

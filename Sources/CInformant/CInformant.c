@@ -23,10 +23,40 @@
 #include <sys/proc_info.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #include <sandbox.h>
+
+// MARK: - gzip
+
+int64_t inf_gunzip(const uint8_t *data, size_t len, size_t max_out, void *ctx, inf_chunk_callback cb) {
+    if (len > UINT32_MAX) return -1;
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    // 16 + MAX_WBITS: gzip only, with its checksum verified.
+    if (inflateInit2(&z, 16 + MAX_WBITS) != Z_OK) return -1;
+    z.next_in = (Bytef *)data;
+    z.avail_in = (uInt)len;
+    uint8_t out[65536];
+    size_t total = 0;
+    int r = Z_OK;
+    while (r == Z_OK) {
+        z.next_out = out;
+        z.avail_out = sizeof out;
+        r = inflate(&z, Z_NO_FLUSH);
+        size_t n = sizeof out - z.avail_out;
+        if ((r != Z_OK && r != Z_STREAM_END) || n > max_out - total) {
+            r = Z_DATA_ERROR;
+            break;
+        }
+        if (n > 0) cb(ctx, out, n);
+        total += n;
+    }
+    inflateEnd(&z);
+    return r == Z_STREAM_END ? (int64_t)total : -1;
+}
 
 // MARK: - libproc socket enumeration
 

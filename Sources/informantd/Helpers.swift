@@ -19,7 +19,6 @@
         private var backoff: TimeInterval = 1
         private(set) var running = false
         private(set) var restarts = 0
-        var helperPID: pid_t { pid }
 
         init(queue: DispatchQueue, onRecord: @escaping (IPAddress, UInt32, String) -> Void) {
             self.queue = queue
@@ -122,31 +121,40 @@
     /// Downloads a feed through the sandboxed informant-feeds helper and checks
     /// everything it returns.
     enum FeedFetcher {
-        struct Result {
-            var entries: [CIDR]
-            var rejected: Int
+        static func fetch(_ feed: FeedSource) throws -> FeedParseResult {
+            let (text, count) = try run([feed.url], timeout: 90)
+            let parsed = FeedParser.parse(text)
+            guard parsed.count == count else { throw ValidationError("helper output failed validation") }
+            return parsed
         }
 
-        static func fetch(_ feed: FeedSource) throws -> Result {
+        /// The current address ranges of these networks.
+        static func fetchNetworks(_ numbers: Set<UInt32>) throws -> [UInt32: ASNetwork] {
+            let list = numbers.sorted().map(String.init).joined(separator: ",")
+            let (text, count) = try run(["networks", list], timeout: 300)
+            guard let found = ASNRanges.parse(text, wanted: numbers), Set(found.keys) == numbers,
+                found.values.reduce(0, { $0 + $1.cidrs.count }) == count
+            else { throw ValidationError("helper output failed validation") }
+            return found
+        }
+
+        private static func run(_ args: [String], timeout: TimeInterval) throws -> (text: String, count: Int) {
             guard FileSecurity.isRootOwned(Paths.feedsHelper) else {
                 throw ValidationError("feeds helper is not root-owned")
             }
             let r = Subprocess.run(
-                Paths.feedsHelper, [feed.url], maxOutput: 8 * 1024 * 1024, timeout: 90,
-                mergeStderr: false)
+                Paths.feedsHelper, args, maxOutput: 8 * 1024 * 1024, timeout: timeout, mergeStderr: false)
             let text = String(decoding: r.output, as: UTF8.self)
             guard r.status == 0, !r.truncated else {
-                let msg = text.split(separator: "\n").last.map(String.init) ?? "exit \(r.status)"
-                throw ValidationError("download failed: \(msg.prefix(200))")
+                let msg = AppInfo.cleanName(
+                    text.split(separator: "\n").last.map(String.init) ?? "exit \(r.status)", limit: 200)
+                throw ValidationError("download failed: \(msg)")
             }
             // The final "# end <count>" line shows the output is complete.
-            let lines = text.split(separator: "\n")
-            guard let last = lines.last, last.hasPrefix("# end "), let count = Int(last.dropFirst(6)) else {
-                throw ValidationError("incomplete helper output")
-            }
-            let parsed = FeedParser.parse(text)
-            guard parsed.entries.count == count else { throw ValidationError("helper output failed validation") }
-            return Result(entries: parsed.entries, rejected: parsed.rejected)
+            guard let last = text.split(separator: "\n").last, last.hasPrefix("# end "),
+                let count = Int(last.dropFirst(6))
+            else { throw ValidationError("incomplete helper output") }
+            return (text, count)
         }
     }
 #endif

@@ -5,7 +5,6 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)"
-BUILD=.build/arm64-apple-macosx/release
 STAGE="dist/informant-$VERSION-arm64"
 
 # INFORMANT_COVERAGE=1 adds code coverage instrumentation (CI only).
@@ -15,6 +14,8 @@ if [ "${INFORMANT_COVERAGE:-}" = 1 ]; then
            -Xcc -fprofile-instr-generate -Xcc -fcoverage-mapping)
 fi
 swift build -c release --arch arm64 ${FLAGS[@]+"${FLAGS[@]}"}
+# Where the programs end up depends on the Swift version.
+BUILD="$(swift build -c release --arch arm64 ${FLAGS[@]+"${FLAGS[@]}"} --show-bin-path)"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Informant.app/Contents/MacOS" "$STAGE/Informant.app/Contents/Resources" "$STAGE/bin" "$STAGE/share"

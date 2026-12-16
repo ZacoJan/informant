@@ -15,6 +15,15 @@
         private var loadedRules: String?
         private var loadedTables: [String: Int] = [:]
         private var lastPolicy: PolicySnapshot?
+        private struct TableFile {
+            var path: String
+            var hash: Int
+            var empty: Bool
+        }
+        /// The files written for countries and feeds, and what they were made from.
+        private var savedLists: (lists: PolicySnapshot.Lists, files: [String: TableFile], dropped: Int)?
+        /// Rules for single connections; nil until first loaded.
+        private var loadedAppRules: String?
 
         func start() {
             releaseStaleToken()
@@ -34,25 +43,50 @@
         func apply(_ policy: PolicySnapshot) {
             lastPolicy = policy
             guard active else { return }
-            let (tables, dropped) = policy.tables(limit: PFCompiler.maxTableEntries)
             var errors = [String]()
+            var files: [String: TableFile] = [:]
+            func write(_ tables: [String: [CIDR]]) -> Bool {
+                var ok = true
+                for (name, cidrs) in tables {
+                    let text = PFCompiler.tableFile(cidrs)
+                    let path = Paths.tables + "/\(name).txt"
+                    let hash = text.hashValue
+                    if loadedTables[name] != hash || !FileManager.default.fileExists(atPath: path) {
+                        do { try FileSecurity.writeAtomically(Data(text.utf8), to: path) } catch {
+                            errors.append("writing table \(name) failed: \(error)")
+                            ok = false
+                            continue
+                        }
+                    }
+                    files[name] = TableFile(path: path, hash: hash, empty: cidrs.isEmpty)
+                }
+                return ok
+            }
+            let small = policy.ruleTables()
+            _ = write(small)
+
+            // Country and feed tables can hold 180,000 entries. Reuse their files
+            // unless the lists changed. Room for rules is set aside in steps, so
+            // that one more rule does not change how many entries fit.
+            let used = small.values.reduce(0) { $0 + $1.count }
+            let limit = max(0, PFCompiler.maxTableEntries - (used / 8192 + 1) * 8192)
+            let lists = policy.lists(limit: limit)
+            let dropped: Int
+            if let saved = savedLists, saved.lists == lists,
+                saved.files.values.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) })
+            {
+                files.merge(saved.files) { a, _ in a }
+                dropped = saved.dropped
+            } else {
+                let (tables, n) = policy.listTables(limit: limit)
+                dropped = n
+                let ok = write(tables)
+                savedLists = ok ? (lists, files.filter { tables[$0.key] != nil }, n) : nil
+            }
             if dropped > 0 {
                 errors.append(
                     "\(dropped) country/feed ranges not loaded: pf table limit of \(PFCompiler.maxTableEntries) entries reached"
                 )
-            }
-            var files: [String: (path: String, hash: Int, empty: Bool)] = [:]
-            for (name, cidrs) in tables {
-                let text = PFCompiler.tableFile(cidrs)
-                let path = Paths.tables + "/\(name).txt"
-                let hash = text.hashValue
-                if loadedTables[name] != hash || !FileManager.default.fileExists(atPath: path) {
-                    do { try FileSecurity.writeAtomically(Data(text.utf8), to: path) } catch {
-                        errors.append("writing table \(name) failed: \(error)")
-                        continue
-                    }
-                }
-                files[name] = (path, hash, cidrs.isEmpty)
             }
 
             let rules = PFCompiler.rules(for: policy, tableDirectory: Paths.tables)
@@ -64,6 +98,11 @@
                 }
                 loadedRules = rules
                 loadedTables = files.mapValues(\.hash)
+                // Make sure the app rules are still there under the new rules.
+                if let apps = loadedAppRules, !apps.isEmpty {
+                    let r = pfctl(["-a", PFCompiler.appAnchor, "-f", "-"], input: Data(apps.utf8))
+                    if r.status != 0 { loadedAppRules = nil }
+                }
             } else {
                 for (name, f) in files where loadedTables[name] != f.hash {
                     let r =
@@ -79,6 +118,25 @@
                 }
             }
             if errors.isEmpty { lastError = nil } else { fail(errors.joined(separator: "; ")) }
+        }
+
+        /// Loads the rules for single connections. Returns false if pf refused them.
+        @discardableResult
+        func applyOverrides(_ overrides: [AppOverride]) -> Bool {
+            guard active else { return false }
+            let text = PFCompiler.appRules(overrides)
+            guard text != loadedAppRules else { return true }
+            let r =
+                text.isEmpty
+                ? pfctl(["-a", PFCompiler.appAnchor, "-F", "rules"])
+                : pfctl(["-a", PFCompiler.appAnchor, "-f", "-"], input: Data(text.utf8))
+            // An anchor that never held rules cannot be flushed; that is fine.
+            guard r.status == 0 || text.isEmpty else {
+                fail("loading app rules failed: \(String(decoding: r.output.prefix(400), as: UTF8.self))")
+                return false
+            }
+            loadedAppRules = text
+            return true
         }
 
         /// Checks that pf is on and the anchor is loaded, and restores them if not.
@@ -110,6 +168,15 @@
                 loadedTables = [:]
                 if let p = lastPolicy { apply(p) }
             }
+            guard let apps = loadedAppRules, !apps.isEmpty else { return }
+            let loaded = pfctl(["-a", PFCompiler.appAnchor, "-s", "rules"])
+            if loaded.status != 0 || !String(decoding: loaded.output, as: UTF8.self).contains("port = ") {
+                os_log("App rules were flushed by something else; reloading", log: log, type: .error)
+                repairs += 1
+                let r = pfctl(["-a", PFCompiler.appAnchor, "-f", "-"], input: Data(apps.utf8))
+                // If that failed, the next `applyOverrides` tries again.
+                loadedAppRules = r.status == 0 ? apps : nil
+            }
         }
 
         /// Adds one address to a table without a full reload. The next `apply`
@@ -129,7 +196,9 @@
 
         /// Removes all Informant rules (clean shutdown in fail-open mode).
         func flush() {
+            _ = pfctl(["-a", PFCompiler.appAnchor, "-F", "rules"])
             _ = pfctl(["-a", PFCompiler.anchor, "-F", "all"])
+            loadedAppRules = nil
             loadedRules = nil
             loadedTables = [:]
         }

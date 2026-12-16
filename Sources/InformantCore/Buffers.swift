@@ -30,6 +30,86 @@ public struct DNSCache {
     public var entries: [(IPAddress, String)] { map.map { ($0.key, $0.value) } }
 }
 
+/// Keeps the last result of slow work and repeats the work only for new
+/// input. Comparing unchanged arrays is instant, because they share storage.
+public struct Memo<Input: Equatable, Output> {
+    private var last: (input: Input, output: Output)?
+
+    public init() {}
+
+    public mutating func value(for input: Input, _ make: () -> Output) -> Output {
+        if let l = last, l.input == input { return l.output }
+        let o = make()
+        last = (input, o)
+        return o
+    }
+}
+
+/// The addresses each domain in a rule has resolved to. Kept apart from
+/// `DNSCache`, which knows one name per address: on shared hosting another
+/// website with the same address must not lift a block.
+public struct DomainAddresses {
+    private var seen: [String: [IPAddress: Date]] = [:]
+    /// How long an address counts after it was last in a DNS answer.
+    public let lifetime: TimeInterval
+    public let maxPerDomain: Int
+
+    public init(lifetime: TimeInterval = 24 * 3600, maxPerDomain: Int = 4096) {
+        self.lifetime = lifetime
+        self.maxPerDomain = max(1, maxPerDomain)
+    }
+
+    /// Follows the domains that have rules. New ones start with what `known` has.
+    public mutating func track(
+        _ domains: Set<String>, known: @autoclosure () -> [(IPAddress, String)], now: Date = Date()
+    ) {
+        seen = seen.filter { domains.contains($0.key) }
+        guard domains.contains(where: { seen[$0] == nil }) else { return }
+        let known = known()
+        for d in domains where seen[d] == nil {
+            seen[d] = [:]
+            for (ip, name) in known where Domain.matches(host: name, domain: d) { add(ip, to: d, now: now) }
+        }
+    }
+
+    /// Records a DNS answer. Returns true if it adds an address to a domain.
+    public mutating func learn(ip: IPAddress, name: String, now: Date = Date()) -> Bool {
+        var new = false
+        for d in seen.keys where Domain.matches(host: name, domain: d) {
+            if seen[d]![ip] == nil { new = true }
+            add(ip, to: d, now: now)
+        }
+        return new
+    }
+
+    private mutating func add(_ ip: IPAddress, to domain: String, now: Date) {
+        if seen[domain]![ip] == nil, seen[domain]!.count >= maxPerDomain,
+            let oldest = seen[domain]!.min(by: { $0.value < $1.value })
+        {
+            seen[domain]![oldest.key] = nil
+        }
+        seen[domain]![ip] = now
+    }
+
+    /// Forgets addresses not seen for `lifetime`. Returns true if any were.
+    public mutating func prune(now: Date = Date()) -> Bool {
+        var changed = false
+        for d in seen.keys {
+            let kept = seen[d]!.filter { now.timeIntervalSince($0.value) <= lifetime }
+            if kept.count != seen[d]!.count {
+                seen[d] = kept
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /// Every known address with the domain it belongs to.
+    public var resolutions: [(IPAddress, String)] {
+        seen.flatMap { domain, ips in ips.keys.map { ($0, domain) } }
+    }
+}
+
 /// Connections seen before their DNS answer was read. A name is only given to
 /// recent ones: later, the same address may belong to another website.
 public struct UnnamedFlows {

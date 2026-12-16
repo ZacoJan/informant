@@ -12,7 +12,7 @@ let package = Package(
         .target(name: "WorldMap"),
 
         // Thin C layer over Darwin APIs (libproc, BPF, sandbox, NetworkStatistics, posix_spawn).
-        .target(name: "CInformant"),
+        .target(name: "CInformant", linkerSettings: [.linkedLibrary("z", .when(platforms: [.macOS]))]),
 
         .executableTarget(name: "informantd", dependencies: ["InformantCore", "GeoIP", "CInformant"]),
         .executableTarget(name: "informant-dns", dependencies: ["InformantCore", "DNSParser", "CInformant"]),

@@ -8,17 +8,25 @@
     /// start time, so a reused pid never gets another process's identity.
     final class ProcIdentity {
         private var cache: [Int32: (start: UInt64, info: AppInfo)] = [:]
-        private let appleAnchor: SecRequirement? = {
+        /// Apple's own programs.
+        private let appleAnchor = ProcIdentity.requirement("anchor apple")
+        /// Anything signed with a certificate that Apple issued.
+        private let appleIssued = ProcIdentity.requirement("anchor apple generic")
+
+        private static func requirement(_ text: String) -> SecRequirement? {
             var r: SecRequirement?
-            return SecRequirementCreateWithString("anchor apple" as CFString, [], &r) == errSecSuccess ? r : nil
-        }()
+            return SecRequirementCreateWithString(text as CFString, [], &r) == errSecSuccess ? r : nil
+        }
 
         /// `fallbackName` is used if the process exited before it could be checked.
         func info(pid: Int32, fallbackName: String = "") -> AppInfo {
             let start = inf_proc_start_usec(pid)
             if let c = cache[pid] {
                 // The process is gone. Its last known identity is the best answer.
-                if (c.start == start && start != 0) || start == 0 { return c.info }
+                if start == 0 { return c.info }
+                // A process keeps its pid and start time when it runs another
+                // program in its place, so compare the program too.
+                if c.start == start, c.info.path == ProcIdentity.path(pid: pid) { return c.info }
             }
             if start == 0, !fallbackName.isEmpty {
                 let name = AppInfo.cleanName(fallbackName)
@@ -33,9 +41,7 @@
         }
 
         private func resolve(pid: Int32) -> AppInfo {
-            var buf = [CChar](repeating: 0, count: 4096)
-            let n = inf_proc_path(pid, &buf, UInt32(buf.count))
-            let path = n > 0 ? String(cString: buf) : ""
+            let path = ProcIdentity.path(pid: pid)
             let name = ProcIdentity.displayName(path: path, pid: pid)
 
             var code: SecCode?
@@ -60,20 +66,28 @@
                     teamID = d[kSecCodeInfoTeamIdentifier as String] as? String
                 }
             }
+            func meets(_ r: SecRequirement?) -> Bool {
+                r.map { SecCodeCheckValidity(code, [], $0) == errSecSuccess } ?? false
+            }
+            // Anyone can write any team or identifier into a signature, so both
+            // count only if Apple issued the certificate. Otherwise use the path.
             let identity: String
-            if valid, let id = signingID, let team = teamID {
+            if valid, let id = signingID, let team = teamID, meets(appleIssued) {
                 identity = "\(team):\(id)"
-            } else if valid, let id = signingID, let req = appleAnchor,
-                SecCodeCheckValidity(code, [], req) == errSecSuccess
-            {
+            } else if valid, let id = signingID, meets(appleAnchor) {
                 identity = "apple:\(id)"
+                teamID = nil
             } else {
-                // Ad-hoc signers choose their own identifier, so use the path.
-                identity = "path:\(path)"
+                return AppInfo(
+                    identity: "path:\(path)", displayName: name, path: path, teamID: nil, signed: false, pid: pid)
             }
             return AppInfo(
-                identity: identity, displayName: name, path: path, teamID: valid ? teamID : nil,
-                signed: valid && signingID != nil, pid: pid)
+                identity: identity, displayName: name, path: path, teamID: teamID, signed: true, pid: pid)
+        }
+
+        private static func path(pid: Int32) -> String {
+            var buf = [CChar](repeating: 0, count: 4096)
+            return inf_proc_path(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : ""
         }
 
         static func displayName(path: String, pid: Int32) -> String {

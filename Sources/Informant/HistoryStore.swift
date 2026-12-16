@@ -8,23 +8,26 @@
     final class HistoryStore {
         private var db: OpaquePointer?
         private let queue = DispatchQueue(label: "informant.history")
-        var retentionDays = 7
+        private let retentionDays = 7
         /// Flow ids already stored, since a flow is reported on every state change.
         private var recorded = Set<UInt64>()
         private var pruneTimer: DispatchSourceTimer?
 
-        init() {
+        /// With `inMemory`, nothing is read from or written to disk.
+        init(inMemory: Bool = false) {
             let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("Informant", isDirectory: true)
-            try? FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
-            let path = dir.appendingPathComponent("history.sqlite").path
+            let path = inMemory ? ":memory:" : dir.appendingPathComponent("history.sqlite").path
+            if !inMemory {
+                try? FileManager.default.createDirectory(
+                    at: dir, withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700])
+            }
             guard
                 sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
                     == SQLITE_OK
             else { db = nil; return }
-            chmod(path, 0o600)
+            if !inMemory { chmod(path, 0o600) }
             exec("PRAGMA journal_mode=WAL")
             exec(
                 """
@@ -33,6 +36,7 @@
                     host TEXT, country TEXT, allowed INTEGER, reason TEXT, bytes_in INTEGER, bytes_out INTEGER)
                 """)
             exec("CREATE INDEX IF NOT EXISTS flows_time ON flows(time)")
+            exec("CREATE INDEX IF NOT EXISTS flows_id ON flows(id)")
             let t = DispatchSource.makeTimerSource(queue: queue)
             t.schedule(deadline: .now(), repeating: .seconds(3600), leeway: .seconds(60))
             t.setEventHandler { [weak self] in self?.prune() }
@@ -45,12 +49,13 @@
             guard !candidates.isEmpty else { return }
             queue.async { [weak self] in
                 guard let self = self, let db = self.db else { return }
-                // Flow ids restart with the daemon, so a bounded set is enough.
                 if self.recorded.count > 100_000 { self.recorded.removeAll() }
                 let new = candidates.filter { self.recorded.insert($0.id).inserted }
                 guard !new.isEmpty else { return }
                 var stmt: OpaquePointer?
-                let sql = "INSERT INTO flows VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                // The daemon sends recent connections again whenever the app starts.
+                let sql =
+                    "INSERT INTO flows SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13 WHERE NOT EXISTS (SELECT 1 FROM flows WHERE id = ?1)"
                 guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
                 defer { sqlite3_finalize(stmt) }
                 self.exec("BEGIN")
@@ -88,7 +93,7 @@
         func countryCounts(hours: Double, completion: @escaping ([String: (allowed: Int, blocked: Int)]) -> Void) {
             queue.async { [weak self] in
                 var out: [String: (allowed: Int, blocked: Int)] = [:]
-                guard let db = self?.db else { return DispatchQueue.main.async { completion(out) } }
+                guard let db = self?.db else { return onMainRunLoop { completion(out) } }
                 var stmt: OpaquePointer?
                 let sql =
                     "SELECT country, allowed, COUNT(*) FROM flows WHERE time > ? AND country IS NOT NULL GROUP BY country, allowed"
@@ -104,7 +109,7 @@
                     }
                 }
                 sqlite3_finalize(stmt)
-                DispatchQueue.main.async { completion(out) }
+                onMainRunLoop { completion(out) }
             }
         }
 
@@ -122,7 +127,6 @@
         func clear() {
             queue.async { [weak self] in
                 self?.exec("DELETE FROM flows")
-                self?.recorded.removeAll()
             }
         }
 

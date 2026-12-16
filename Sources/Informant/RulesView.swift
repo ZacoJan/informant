@@ -5,7 +5,7 @@
     /// Rules, grouped by the app they were made for.
     struct RulesView: View {
         @ObservedObject var client: DaemonClient
-        @State private var editing: RuleDraft?
+        @ViewState private var editing: RuleDraft?
 
         private struct Group {
             let key: String?
@@ -15,7 +15,7 @@
 
         private var groups: [Group] {
             var out = [Group]()
-            for (key, rules) in Dictionary(grouping: client.config.rules, by: { $0.appIdentity }) {
+            for (key, rules) in Dictionary(grouping: client.config.effectiveRules, by: { $0.appIdentity }) {
                 let name = key.map { appName(for: $0, in: rules) } ?? "All apps"
                 let sorted = rules.sorted { $0.created > $1.created }
                 out.append(Group(key: key, name: name, rules: sorted))
@@ -35,6 +35,42 @@
                 ?? AppInfo.shortName(identity: identity)
         }
 
+        /// The app's name, with what happens to traffic no other rule covers.
+        @ViewBuilder private func header(_ group: Group) -> some View {
+            if let app = group.key {
+                let current = group.rules.first { $0.target == .any }
+                HStack {
+                    Text(group.name)
+                    Spacer()
+                    Picker(
+                        "Everything else",
+                        selection: Binding(
+                            get: { current?.action },
+                            set: { setDefault($0, app: app, name: group.name, current: current) })
+                    ) {
+                        Text("No rule").tag(RuleAction?.none)
+                        Text("Allow").tag(Optional(RuleAction.allow))
+                        Text("Block").tag(Optional(RuleAction.block))
+                    }
+                    .frame(width: 230)
+                }
+                .padding(.vertical, 2)
+            } else {
+                Text(group.name)
+            }
+        }
+
+        private func setDefault(_ action: RuleAction?, app: String, name: String, current: Rule?) {
+            guard action != current?.action else { return }
+            if let a = action {
+                let r = Rule(
+                    id: current?.id ?? UUID(), action: a, target: .any, appIdentity: app, appName: name, appOnly: true)
+                client.send(current == nil ? .addRule(r) : .replaceRule(r))
+            } else if let c = current {
+                client.send(.removeRule(c.id))
+            }
+        }
+
         var body: some View {
             VStack(alignment: .leading) {
                 HStack {
@@ -50,7 +86,7 @@
                 } else {
                     List {
                         ForEach(groups, id: \.key) { group in
-                            Section(header: Text(group.name)) {
+                            Section(header: header(group)) {
                                 ForEach(group.rules) { r in
                                     RuleRow(rule: r, edit: { editing = RuleDraft(r) }) {
                                         client.send(.removeRule(r.id))
@@ -61,7 +97,7 @@
                     }
                 }
                 Text(
-                    "Blocks apply to every app on this Mac: macOS only lets Informant filter by destination. The app a rule was made for is no longer asked about that destination."
+                    "Rules marked \"this app only\" are applied to each connection as it opens, so a very short one can finish first. Other blocks apply to every app."
                 )
                 .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -82,7 +118,13 @@
             for r in client.config.rules {
                 if let id = r.appIdentity { seen[id] = seen[id] ?? appName(for: id, in: [r]) }
             }
-            return seen.map { ($0.key, $0.value) }.sorted { $0.name.lowercased() < $1.name.lowercased() }
+            // Processes that could not be identified cannot have rules.
+            let usable = seen.filter { !$0.key.hasPrefix("exited:") && !$0.key.hasPrefix("pid:") }
+            let names = Dictionary(grouping: usable.values, by: { $0 })
+            return usable.map { id, name in
+                (identity: id, name: names[name]!.count > 1 ? "\(name) (\(id))" : name)
+            }
+            .sorted { $0.name.lowercased() < $1.name.lowercased() }
         }
     }
 
@@ -91,6 +133,13 @@
         let edit: () -> Void
         let remove: () -> Void
 
+        private var reach: String {
+            if rule.isAppOnly { return rule.target == .any ? "" : " · this app only" }
+            guard rule.appIdentity != nil else { return "" }
+            if rule.action == .block { return " · blocked for every app" }
+            return " · allowed for every app"
+        }
+
         var body: some View {
             let f = rule.target.friendly
             HStack {
@@ -98,7 +147,7 @@
                     .foregroundColor(rule.action == .allow ? .green : .red).frame(width: 50, alignment: .leading)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(f.title).font(.system(.body, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                    Text(f.detail).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                    Text(f.detail + reach).font(.caption).foregroundColor(.secondary).lineLimit(1)
                 }
                 Spacer()
                 Button("Edit", action: edit)
@@ -115,6 +164,7 @@
             case website = "A website"
             case address = "One IP address"
             case range = "A range of IP addresses"
+            case everything = "Everything an app connects to"
         }
 
         enum Size: Hashable {
@@ -134,7 +184,8 @@
         init(_ rule: Rule) {
             original = rule
             action = rule.action
-            app = rule.appIdentity
+            // Answers to prompts name the app that asked but can apply to all of them.
+            app = rule.isAppOnly ? rule.appIdentity : nil
             switch rule.target {
             case .domain(let d):
                 kind = .website
@@ -145,14 +196,21 @@
             case .network(let c):
                 kind = .range
                 text = c.description
+            case .any:
+                kind = .everything
             }
         }
 
         /// The target described by the draft, or an explanation of what is wrong.
         var target: Result<RuleTarget, ValidationError> {
             let t = text.trimmingCharacters(in: .whitespaces)
+            if kind == .everything {
+                return app == nil ? .failure(ValidationError("Choose the app this rule is for.")) : .success(.any)
+            }
             if t.isEmpty { return .failure(ValidationError("")) }
             switch kind {
+            case .everything:
+                return .success(.any)
             case .website:
                 var host = t.lowercased()
                 if let u = URL(string: host), let h = u.host { host = h }  // pasted links
@@ -187,13 +245,13 @@
             let t = try target.get()
             return try Rule(
                 id: original?.id ?? UUID(), action: action, target: t, appIdentity: app,
-                appName: app == nil ? nil : appName, created: original?.created ?? Date()
+                appName: app == nil ? nil : appName, appOnly: app != nil, created: original?.created ?? Date()
             ).validated()
         }
     }
 
     struct RuleEditor: View {
-        @State var draft: RuleDraft
+        @ViewState var draft: RuleDraft
         let apps: [(identity: String, name: String)]
         let save: (Rule?, Rule) -> Void
         let cancel: () -> Void
@@ -220,8 +278,10 @@
                     ForEach(RuleDraft.Kind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
 
-                TextField(placeholder, text: $draft.text)
-                    .font(.system(.body, design: .monospaced))
+                if draft.kind != .everything {
+                    TextField(placeholder, text: $draft.text)
+                        .font(.system(.body, design: .monospaced))
+                }
 
                 if draft.kind == .range && !draft.text.contains("/") {
                     Picker("How many addresses", selection: $draft.size) {
@@ -235,7 +295,7 @@
                 preview
 
                 Picker("For", selection: $draft.app) {
-                    Text("All apps").tag(String?.none)
+                    Text(draft.kind == .everything ? "Choose an app" : "All apps").tag(String?.none)
                     ForEach(apps, id: \.identity) { Text($0.name).tag(Optional($0.identity)) }
                 }
                 Text(appNote).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -259,6 +319,7 @@
             case .website: return "example.com"
             case .address: return "203.0.113.7"
             case .range: return "210.0.0.1 or 210.0.0.0/18"
+            case .everything: return ""
             }
         }
 
@@ -282,9 +343,15 @@
             if draft.app == nil {
                 return "Applies to every app."
             }
+            let name = appName ?? "This app"
+            if draft.kind == .everything {
+                return draft.action == .block
+                    ? "Only affects \(name). Add Allow rules for the places it may still reach."
+                    : "Only affects \(name), which is no longer asked about. Blocklists and Block rules still apply."
+            }
             return draft.action == .block
-                ? "The block applies to every app on this Mac: macOS only lets Informant filter by destination. \(appName ?? "This app") will no longer be asked about it."
-                : "\(appName ?? "This app") will no longer be asked about this destination. Other apps are still asked."
+                ? "Only affects \(name). Informant stops each connection as it opens; a very short one can finish first."
+                : "Only affects \(name). Other apps are still asked."
         }
     }
 #endif

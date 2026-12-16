@@ -5,6 +5,8 @@
 
     /// Pending prompts, in arrival order, and the one being shown.
     final class PromptQueue: ObservableObject {
+        /// Whether approving a destination opens it for this app only.
+        @Published var approvalsPerApp = false
         @Published private(set) var prompts: [PromptRequest] = []
         @Published var currentID: UUID?
         @Published var expanded = false
@@ -66,7 +68,8 @@
                 if let p = queue.current {
                     PromptView(
                         prompt: p, countryName: p.country.map(countryName), queued: queue.prompts.count - 1,
-                        expanded: queue.expanded, armDelay: queue.pickedByUser ? 0 : armDelay,
+                        expanded: queue.expanded, approvalsPerApp: queue.approvalsPerApp,
+                        armDelay: queue.pickedByUser ? 0 : armDelay,
                         toggleList: { queue.expanded.toggle() },
                         decide: { decide(p, $0) }
                     )
@@ -148,19 +151,37 @@
         let countryName: String?
         let queued: Int
         var expanded = false
+        var approvalsPerApp = false
         var armDelay: TimeInterval = 1
         var toggleList: () -> Void = {}
         /// Nil when dismissed without a decision.
         let decide: (PromptDecision?) -> Void
 
-        @State private var scope: PromptScope = .host
+        @ViewState private var scope: PromptScope = .host
+        @ViewState private var onlyThisApp = false
         /// Buttons start disabled so a click meant for another window cannot
         /// answer a prompt that just appeared.
-        @State private var armed = false
+        @ViewState private var armed = false
 
         private var destination: String { prompt.hostname ?? prompt.remote.description }
         private var choices: [PromptChoice] { prompt.choices(countryName: countryName) }
         private var choice: PromptChoice? { choices.first { $0.scope == scope } }
+        private var blockDecision: PromptDecision {
+            scope == .everything || (onlyThisApp && scope != .country) ? .blockForApp(scope) : .block(scope)
+        }
+        private var allowReach: String {
+            scope == .everything || approvalsPerApp
+                ? "Allowing applies to \(prompt.app.displayName) only. "
+                : "Allowing applies to every app on this Mac. "
+        }
+        private var reach: String {
+            switch blockDecision {
+            case .blockForApp:
+                return
+                    "Informant stops each of this app's connections as it opens. A very short one can finish first."
+            default: return "Blocking applies to every app."
+            }
+        }
 
         var body: some View {
             VStack(alignment: .leading, spacing: 10) {
@@ -203,15 +224,21 @@
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                Text("Blocking applies to every app on this Mac: macOS only lets Informant filter by destination.")
-                    .font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                if scope != .everything && scope != .country {
+                    Picker("Block for", selection: $onlyThisApp) {
+                        Text("Every app").tag(false)
+                        Text("Only \(prompt.app.displayName)").tag(true)
+                    }
+                }
+                Text((choice?.blockOnly == true ? "" : allowReach) + reach).font(.caption2).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Ignore") { decide(nil) }
                     Spacer()
                     Button("Allow Once") { decide(.allowOnce) }.disabled(!armed)
                     Button("Allow") { decide(.allowAlways(scope)) }
                         .disabled(!armed || choice?.blockOnly == true)
-                    Button("Block") { decide(.block(scope)) }.disabled(!armed)
+                    Button("Block") { decide(blockDecision) }.disabled(!armed)
                 }
             }
             .padding(16)

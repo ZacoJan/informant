@@ -15,6 +15,8 @@ jobs:
     container: swift:6.0
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Builds without Xcode
+        run: scripts/check-compat.sh
       - name: Check formatting (swift-format, clang-format)
         run: |
           apt-get update -qq && apt-get install -y -qq clang-format >/dev/null
@@ -58,6 +60,8 @@ jobs:
         run: swift test
       - name: Bundle (instrumented for coverage)
         run: INFORMANT_COVERAGE=1 INFORMANT_RELEASE_URL=http://127.0.0.1:8765 scripts/bundle.sh
+      - name: Programs run on the oldest supported macOS
+        run: scripts/check-compat.sh dist/informant-*-arm64
       - name: Install with the one-command installer
         run: |
           mkdir -m 1777 /tmp/informant-prof
@@ -99,6 +103,10 @@ jobs:
         run: scripts/ci-check.sh ask
       - name: Block, panic, unblock
         run: scripts/ci-check.sh block
+      - name: Rules for one app
+        run: scripts/ci-check.sh apps
+      - name: Statistics
+        run: scripts/ci-check.sh statistics
       - name: Country blocklist
         run: scripts/ci-check.sh country
       - name: Threat feeds

@@ -31,6 +31,12 @@ public struct CIDR: Hashable, Comparable, Codable, CustomStringConvertible, Send
         self.init(address: ip, prefix: n)
     }
 
+    /// The fewest prefixes that cover first to last. Empty if they do not form a range.
+    public static func covering(_ first: IPAddress, _ last: IPAddress) -> [CIDR] {
+        guard first.family == last.family, first.value <= last.value else { return [] }
+        return CIDRSet.cover(CIDRSet.Range(lo: first.value, hi: last.value), family: first.family)
+    }
+
     public var family: IPAddress.Family { network.family }
     public var first: U128 { network.value }
     public var last: U128 { network.value | CIDR.hostMask(width: family.bitWidth, prefix: prefix) }
@@ -124,6 +130,20 @@ public struct CIDRSet: Sendable, Equatable {
         for r in v4 { out += CIDRSet.cover(r, family: .v4) }
         for r in v6 { out += CIDRSet.cover(r, family: .v6) }
         return out
+    }
+
+    /// How many IPv4 addresses the set covers.
+    public var v4Count: Int {
+        v4.reduce(0) { n, r in CIDRSet.cover(r, family: .v4).reduce(n) { $0 + 1 << (32 - $1.prefix) } }
+    }
+
+    /// How much of IPv6 the set covers, in /32 blocks.
+    public var v6Blocks: Double {
+        v6.reduce(0) { n, r in
+            CIDRSet.cover(r, family: .v6).reduce(n) {
+                $0 + Double(sign: .plus, exponent: 32 - $1.prefix, significand: 1)
+            }
+        }
     }
 
     public func union(_ other: CIDRSet) -> CIDRSet {

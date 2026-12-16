@@ -10,13 +10,19 @@ It needs **no Apple Developer ID**, either to build or to install.
 
 ## Features
 - **Per-app connection monitor.** See every TCP/UDP connection with the app, code-signing identity, hostname, country and traffic.
-- **Ask mode.** A prompt appears for each new app → destination pair: *Allow once*, *Allow*, or *Block*. A choice can cover the website (every server it uses), the whole domain, one address, the nearby network (256 addresses), a wider network (65,536) or the whole country. When several connections are waiting, *+N more* lists them all, grouped by app.
-- **Rules for everyone, or per app.** Add a rule for a website, an address or a range of addresses in plain language, or type CIDR notation such as `210.0.0.0/18`. Rules are grouped by the app they were made for.
+- **Ask mode.** A prompt appears for each new app → destination pair: *Allow once*, *Allow*, or *Block*. A choice can cover the website (every server it uses), the whole domain, one address, the nearby network (256 addresses), a wider network (65,536), the whole country, or everything the app connects to. *Block* can apply to every app or only the one asking. When several connections are waiting, *+N more* lists them all, grouped by app.
+- **Rules for everyone, or per app.** Add a rule for a website, an address or a range of addresses in plain language, or type CIDR notation such as `210.0.0.0/18`. Each app can also be set to allow or block everything else, for example "allow 10.0.0.1, block the rest".
+- **Statistics.** Top countries, apps, kinds of traffic and protocols, data volume and the busiest times of day, over 24 hours, 7 days or 30 days. Only totals are stored, on your Mac.
 - **Offline world map.** Destinations are plotted by country. GeoIP and map data ship with the app, so no lookups leave your Mac.
-- **Country blocklist.** For example, one click blocks Russia and North Korea.
-- **Threat-feed blocklists (opt-in).** abuse.ch Feodo Tracker, Spamhaus DROP/DROPv6, Emerging Threats compromised hosts, FireHOL level 1, or your own HTTPS list.
+- **Live traffic.** Arrows fly between you and each country while data moves, and get thicker with volume. Colour them by direction or give countries their own colours. Your position comes from the Mac's time zone, or you can set it.
+- **Light and dark.** Follows macOS, or choose one in Settings.
+- **Country blocklist.** Block any country, from the list or straight from the map.
+- **Threat intelligence (opt-in).** Block known attacker servers (C2IntelFeeds, abuse.ch Feodo Tracker), criminal-run address ranges and whole networks (Spamhaus DROP, DROPv6 and ASN-DROP), and compromised hosts (Emerging Threats, FireHOL level 1).
+- **Your own block and allow lists.** From a file, pasted text, or any HTTPS web page that shows IP addresses, read again every 12 hours. Allow lists win over blocked countries, networks and threat lists, but not over your block rules. Reads IP addresses, ranges and network numbers (ASNs) in plain text, CSV, JSON or STIX. Domain names and file hashes are not used.
+- **Block a whole provider by network number (ASN).** Type `AS` and the number; Informant finds its current addresses.
 - **Fail-open by default; fail-closed if you want it.** Fail-closed is enforced in the kernel and keeps working even if Informant crashes.
-- **VPN friendly.** Informant never touches routes, DNS or the system VPN slot, and VPN presets keep tunnels reachable in fail-closed mode.
+- **VPN friendly.** Informant never touches routes, DNS or the system VPN slot, and VPN presets, which you turn on in Settings, keep tunnels reachable in fail-closed mode.
+- **Export and import.** Save your settings, your rules or both to a JSON file, and load them on another Mac. A file is checked completely, and you see what it would change before anything is applied.
 
 ## How it works
 
@@ -37,7 +43,7 @@ Informant.app (menu bar, you)  ──XPC, pinned cdhash + admin auth──▶  i
 - **Little Snitch and LuLu** use Apple's Network Extension, which requires a paid Developer ID entitlement. Without one, the extension only loads after you disable System Integrity Protection, which is unacceptable for a security tool.
 - **A local proxy** fed by pf redirects would copy every byte through user space and break QUIC. It would also clash with VPN clients, and cut you off if the proxy crashed.
 
-**The trade-off: blocking is per destination, not per app.** Informant always shows *which app* is connecting, but pf cannot see processes. Blocking `example.com` therefore blocks it for every app, and the prompts say so. "Allow" decisions remember the app, so you are asked again when a different app connects there.
+**Rules for one app work connection by connection.** pf cannot see processes. For a rule that covers one app, the daemon watches for that app's connections and adds a pf rule for each one, matching its local port and remote address. Other apps are not affected, but the rule can only be added once the connection has started, usually within a few hundredths of a second. A very short connection can finish first, so to stop every packet to a destination, block it for every app. Apps that use helper processes (Chrome, Safari) connect under the helper's name, so make the rule for the helper. The DNS and network configuration services cannot be blocked this way, because every app depends on them.
 
 ## Modes
 | | What happens to unknown destinations | If Informant stops |
@@ -45,7 +51,9 @@ Informant.app (menu bar, you)  ──XPC, pinned cdhash + admin auth──▶  i
 | **Fail-open** (default) | Allowed. In Ask mode you get a prompt, and *Block* takes effect immediately, including on the live connection. | Existing blocks stay and everything else passes. A clean stop removes all rules. |
 | **Fail-closed** | Dropped by the kernel. In Ask mode the connection is held (TCP keeps retrying) until you answer. | Still enforced: the kernel keeps the rules. |
 
-**Always allowed**, so you can't lock yourself out: loopback, DHCP, IPv6 neighbour discovery, NTP, your gateway, your DNS servers, local subnets, private networks (configurable, which keeps Tailscale's 100.64/10 working), and the VPN presets you keep enabled (WireGuard, Tailscale, IPsec/IKEv2, OpenVPN).
+**Strict mode** is fail-closed plus *Settings → When you allow a destination, open it for → Only the app that asked*. By default, allowing an address opens it for every app. In strict mode YouTube and Spotify each need their own approval, even for the same address. Two costs: pf cannot see apps, so each new connection is dropped until the daemon has identified it, which can add about a second even for allowed apps; and if Informant stops, approved apps are cut off too. You can also use separate approvals in fail-open mode, where apps connect while you decide.
+
+**Always allowed**, so you can't lock yourself out: loopback, DHCP, IPv6 neighbour discovery, NTP, your gateway, your DNS servers, and the subnets your Mac is on. Two more exceptions are off until you turn them on in *Settings → Never block*: all private networks (which includes Tailscale's 100.64/10), and VPN presets (WireGuard, Tailscale, IPsec/IKEv2, OpenVPN). If you use a VPN, turn its preset on before you choose fail-closed.
 
 **Safety nets:**
 - Switching to fail-closed reverts after 60 seconds unless you confirm that your connection still works.
@@ -61,7 +69,7 @@ You need an Apple Silicon Mac (M1 or later) with macOS 11 or later, and an admin
 curl -fsSL https://github.com/ZacoJan/informant/releases/latest/download/install.sh | bash
 ```
 
-That's it. Enter your Mac password when asked, then look for the ◉ icon in the menu bar. Informant starts in fail-open mode, so nothing is blocked until you decide. Running the same command again upgrades Informant and keeps your rules and settings.
+That's it. Enter your Mac password when asked. The installer checks that Informant is running, then its window opens and asks whether you want to be asked about new connections or just watch. After that, click the ◉ icon in the menu bar for the live map, or right-click it for the options. Informant starts in fail-open mode, so nothing is blocked until you decide. Running the same command again upgrades Informant and keeps your rules and settings.
 
 What the command does:
 1. It downloads the archive of the latest release from GitHub over HTTPS.
@@ -85,13 +93,13 @@ make install
 ## Privacy
 - Connection history is stored in `~/Library/Application Support/Informant/history.sqlite` (mode 0600) and pruned after 7 days.
 - Informant sends no telemetry, makes no update checks, fetches no map tiles, and does no online GeoIP lookups.
-- The only traffic Informant itself makes is downloading the threat feeds **you** enable, roughly every 12 hours.
+- The only traffic Informant itself makes is downloading the threat feeds **you** enable, roughly every 12 hours, and, if you block networks by number or use a list that does, a public routing table from iptoasn.com (about 11 MB, weekly, or when networks are added). The table is searched on your Mac, so nobody learns which networks you block.
 
 ## Security
 See [SECURITY.md](SECURITY.md) for the threat model.
 
 In short:
-- The root daemon parses no untrusted data. DNS packets and feeds are handled by helpers that run as `nobody` inside sandboxes.
+- The root daemon never reads packets or downloads itself. Helpers that run as `nobody` inside sandboxes do, and the daemon checks what they return.
 - Only the exact app build pinned at install time can talk to the daemon.
 - Settings changes need administrator approval.
 
@@ -101,12 +109,15 @@ swift build           # all targets
 swift test            # core, DNS parser, GeoIP and map tests (also run on Linux)
 scripts/bundle.sh     # release build + ad-hoc signed app bundle in dist/
 swift format --in-place --recursive Sources Tests   # formatting (CI checks it)
+scripts/check-compat.sh   # still builds without Xcode (CI checks it)
 ```
 CI runs the unit tests on Linux (with a coverage report) and macOS. It then installs Informant on a macOS runner and drives it through `Informant --cli`, the same XPC path the app uses, checking end to end:
 - **XPC trust:** only the pinned app at `/Applications` can connect. A copy elsewhere, a re-signed app, or the pinned hash without the hardened runtime are all rejected. Changes without admin approval are refused.
 - **Monitoring:** the NetworkStatistics monitor reports each connection with its app, hostname (from matched DNS) and country.
 - **Ask mode:** prompts arrive and are answered, and *Block* cuts the destination.
 - **Blocking:** domain, IP, country and threat-feed blocking are enforced by pf, and panic mode lifts them.
+- **Rules for one app:** only that app is cut off, also mid-download, and a self-signed program cannot pass as another app.
+- **Lists and statistics:** imported block and allow lists and networks by number reach pf, and traffic totals add up.
 - **Fail-closed:** it reverts by itself after 60 seconds, survives the daemon being killed, and the recovery command works.
 - **Recovery:** pf and the anchor are restored if something removes them, and another program's main pf ruleset is left alone.
 - **Helpers:** the DNS helper restarts after a crash and after network changes, runs as `nobody`, and its sandbox stops it from reconfiguring packet capture.

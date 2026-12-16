@@ -46,6 +46,13 @@ int inf_drop_privileges(void);
 /// Applies a sandbox profile to this process. Returns 0 on success.
 int inf_sandbox(const char *profile, char *err, size_t errlen);
 
+/// Receives decompressed data piece by piece.
+typedef void (*inf_chunk_callback)(void *ctx, const uint8_t *data, size_t len);
+
+/// Decompresses gzip data, passing on at most `max_out` bytes. Returns the
+/// total size, or -1 if the data is damaged, incomplete or larger than that.
+int64_t inf_gunzip(const uint8_t *data, size_t len, size_t max_out, void *ctx, inf_chunk_callback cb);
+
 /// Starts a program with default signal handling. Only the listed fds are
 /// inherited (as 3, 4, ...). stdin and stdout are pipes when `in_fd` and
 /// `out_fd` are given, otherwise /dev/null. stderr goes to stdout when
