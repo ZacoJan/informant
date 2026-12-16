@@ -217,43 +217,51 @@
         var body: some View {
             let s = client.config.settings
             ScrollView {
-                Form {
-                    Section(header: Text("Appearance").font(.headline)) {
-                        Picker("Theme", selection: $prefs.theme) {
-                            Text("Same as macOS").tag(AppTheme.system)
-                            Text("Light").tag(AppTheme.light)
-                            Text("Dark").tag(AppTheme.dark)
+                VStack(alignment: .leading, spacing: 22) {
+                    group("Appearance") {
+                        row("Theme") {
+                            Picker("Theme", selection: $prefs.theme) {
+                                Text("Same as macOS").tag(AppTheme.system)
+                                Text("Light").tag(AppTheme.light)
+                                Text("Dark").tag(AppTheme.dark)
+                            }
+                            .pickerStyle(SegmentedPickerStyle())
                         }
-                        .pickerStyle(SegmentedPickerStyle()).frame(maxWidth: 360)
                     }
-                    Section(header: Text("Mode").font(.headline)) {
-                        Picker(
-                            "When an app makes a new connection",
-                            selection: Binding(get: { s.mode }, set: { m in client.update { $0.mode = m } })
-                        ) {
-                            Text("Ask me").tag(PromptMode.ask)
-                            Text("Don't ask (monitor only)").tag(PromptMode.silent)
+                    group("Mode") {
+                        row("When an app makes a new connection") {
+                            Picker(
+                                "When an app makes a new connection",
+                                selection: Binding(get: { s.mode }, set: { m in client.update { $0.mode = m } })
+                            ) {
+                                Text("Ask me").tag(PromptMode.ask)
+                                Text("Don't ask (monitor only)").tag(PromptMode.silent)
+                            }
                         }
-                        Picker(
-                            "Enforcement",
-                            selection: Binding(
-                                get: { s.enforcement }, set: { e in client.update { $0.enforcement = e } })
-                        ) {
-                            Text("Fail-open: block only what I block (default)").tag(Enforcement.failOpen)
-                            Text("Fail-closed: block everything not allowed").tag(Enforcement.failClosed)
+                        row("Enforcement") {
+                            Picker(
+                                "Enforcement",
+                                selection: Binding(
+                                    get: { s.enforcement }, set: { e in client.update { $0.enforcement = e } })
+                            ) {
+                                Text("Fail-open: block only what I block (default)").tag(Enforcement.failOpen)
+                                Text("Fail-closed: block everything not allowed").tag(Enforcement.failClosed)
+                            }
                         }
-                        Picker(
-                            "When you allow a destination, open it for",
-                            selection: Binding(
-                                get: { s.approvalsPerApp }, set: { v in client.update { $0.approvalsPerApp = v } })
-                        ) {
-                            Text("Every app (default)").tag(false)
-                            Text("Only the app that asked").tag(true)
+                        row("When you allow a destination, open it for") {
+                            Picker(
+                                "When you allow a destination, open it for",
+                                selection: Binding(
+                                    get: { s.approvalsPerApp }, set: { v in client.update { $0.approvalsPerApp = v } })
+                            ) {
+                                Text("Every app (default)").tag(false)
+                                Text("Only the app that asked").tag(true)
+                            }
                         }
                         Text(strictness(s)).font(.caption).foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Section(header: Text("Never block").font(.headline)) {
+                    group("Never block") {
                         Text(
                             "All off by default. Turn on what you use, especially a VPN before you choose fail-closed. Your router, DNS servers and the network you are on always stay reachable."
                         )
@@ -285,10 +293,10 @@
                                 get: { s.allowVPNInterfaces }, set: { v in client.update { $0.allowVPNInterfaces = v } }
                             ))
                     }
-                    Section(header: Text("Export and import").font(.headline)) {
+                    group("Export and import") {
                         BackupView(client: client, prefs: prefs)
                     }
-                    Section(header: Text("Status").font(.headline)) {
+                    group("Status") {
                         if let st = client.status {
                             Text(
                                 "Daemon \(st.version) · monitor: \(st.monitor) · pf: \(st.pfActive ? "active" : "inactive")"
@@ -309,6 +317,22 @@
                     }
                 }
                 .padding().frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        private func group<V: View>(_ title: String, @ViewBuilder _ content: () -> V) -> some View {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title).font(.headline)
+                content()
+            }
+        }
+
+        /// A label and its menu. A `Form` would line these up too, but it grows
+        /// wider than the window when a text is long.
+        private func row<V: View>(_ title: String, @ViewBuilder _ menu: () -> V) -> some View {
+            HStack {
+                Text(title).frame(width: 270, alignment: .leading)
+                menu().labelsHidden().frame(maxWidth: 400)
             }
         }
 

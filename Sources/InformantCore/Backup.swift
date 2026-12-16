@@ -154,12 +154,12 @@ public struct Backup: Codable, Equatable, Sendable {
                 "Settings: " + (s.mode == .ask ? "ask about new connections" : "monitor only") + ", "
                     + (s.enforcement == .failOpen ? "fail-open" : "fail-closed") + ".")
             out.append(
-                "\(s.blockedCountries.count) blocked countries, \(s.blockedASNs.count) blocked networks, \(s.enabledFeeds.count) lists turned on."
+                "Blocked countries: \(s.blockedCountries.count). Blocked networks: \(s.blockedASNs.count). Lists turned on: \(s.enabledFeeds.count)."
             )
         }
         if let r = rules {
             let allow = r.filter { $0.action == .allow }.count
-            out.append("\(r.count) rules: \(allow) allow, \(r.count - allow) block.")
+            out.append("Rules: \(allow) allow, \(r.count - allow) block.")
         }
         return out
     }

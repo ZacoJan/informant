@@ -91,57 +91,84 @@ jobs:
           for _ in $(seq 20); do sudo $cli status >/dev/null 2>&1 && break; sleep 1; done
           sudo $cli snapshot | grep -q 11111111-2222-3333-4444-5555555555AA || { echo "upgrade lost the rules"; exit 1; }
           sudo $cli request '{"removeRule":{"_0":"11111111-2222-3333-4444-5555555555AA"}}'
+      # Each check runs even if another failed, so one run shows every problem.
       - name: Daemon, pf anchor and helpers are up
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh running
       - name: XPC peer validation and admin authorisation
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh xpc
       - name: Monitor sees app, hostname and country
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh monitor
       - name: Domain rule
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh domain
       - name: Ask mode prompts
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh ask
       - name: Block, panic, unblock
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh block
       - name: Rules for one app
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh apps
       - name: Statistics
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh statistics
       - name: Country blocklist
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh country
       - name: Threat feeds
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh feeds
       - name: Fail-closed, auto-revert, recovery
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh failclosed
       - name: pf self-repair
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh selfheal
       - name: Foreign main ruleset left alone
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh foreign-ruleset
       - name: Helper restarts and sandbox
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh helpers
       - name: More prompt decisions and expiry
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh decisions
       - name: Held connection in fail-closed
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh held
       - name: Domain rule beats the first connection
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh dnsrace
       - name: Unconfirmed fail-closed across a restart
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh restart-unconfirmed
       - name: Corrupt config
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh config
       - name: Feed errors and private feed URLs
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh feed-errors
       - name: Tampered helper
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh tamper
       - name: Pin and hostile requests
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh pin
       - name: libproc fallback monitor
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh libproc
       - name: Empty main ruleset
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh empty-ruleset
       - name: Unprivileged start refused
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh nonroot
       - name: Clean shutdown
+        if: ${{ !cancelled() }}
         run: scripts/ci-check.sh shutdown
       - name: Render the UI
         if: always()

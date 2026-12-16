@@ -177,29 +177,39 @@ apps)
     other_app() { nc -z -w 5 "$1" 443 2>/dev/null; }
     app_rules() { sudo pfctl -a "$ANCHOR/apps" -s rules 2>/dev/null; }
     say "deny everything for curl cuts a running download, and only curl"
-    curl -s --limit-rate 20k -o /dev/null -m 40 "https://speed.cloudflare.com/__down?bytes=5000000" &
+    rm -f /tmp/cut.bin
+    curl -sN --limit-rate 20k -o /tmp/cut.bin -m 40 "https://speed.cloudflare.com/__down?bytes=5000000" &
     cpid=$!
-    sleep 3
+    size() { stat -f %z /tmp/cut.bin 2>/dev/null || echo 0; }
+    started() { [ "$(size)" -gt 0 ]; }
+    wait_for 10 "the download to start" started
     deny="$(app_rule block '{"any":{}}')"
     cut_off() { app_rules | grep -q "block drop out quick.*port = 443"; }
     wait_for 5 "a rule for curl's connection" cut_off
     app_rules
     sudo pfctl -a "$ANCHOR" -s rules | grep -q 'anchor "apps"' || die "app rules are not evaluated"
-    before="$(json '[f["bytesIn"] for f in s["flows"] if f.get("hostname")=="speed.cloudflare.com"][-1]' 4096)"
-    sleep 6
-    after="$(json '[f["bytesIn"] for f in s["flows"] if f.get("hostname")=="speed.cloudflare.com"][-1]' 4096)"
-    echo "received before: $before, 6 s later: $after"
-    [ "$after" -le $((before + 100000)) ] || die "curl still downloads"
+    # What had already arrived may still be written, at 20 KB/s.
+    sleep 5; before="$(size)"; sleep 5; after="$(size)"
+    echo "received: $before, 5 s later: $after"
+    [ "$after" -eq "$before" ] || die "curl still downloads"
     kill "$cpid" 2>/dev/null || true
     other_app "$TARGET" || die "another app is blocked too"
-    stopped=0
-    for _ in 1 2 3 4 5 6 7 8 9 10; do reachable example.com || stopped=$((stopped + 1)); done
-    echo "new curl connections stopped: $stopped of 10"
-    [ "$stopped" -ge 8 ] || die "too many short connections got through"
+    say "new connections are cut once they last, very short ones can win the race"
+    for _ in 1 2 3 4 5; do
+        if curl -s --limit-rate 20k -o /dev/null -m 8 "https://speed.cloudflare.com/__down?bytes=100000"; then
+            die "a 5 second download got through"
+        fi
+    done
+    # For information: pf learns of a connection only after it has started (see README).
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        curl -s -o /dev/null -m 6 -w '%{http_code} after %{time_total} s\n' https://example.com || true
+    done
     say "one allowed address still works"
     allow="$(app_rule allow "{\"network\":{\"_0\":\"$TARGET/32\"}}")"
     reachable "$TARGET" || die "allowed address unreachable"
-    if reachable 9.9.9.9; then die "curl reached an address that is not allowed"; fi
+    if curl -s --limit-rate 20k -o /dev/null -m 8 "https://speed.cloudflare.com/__down?bytes=100000"; then
+        die "curl reached an address that is not allowed"
+    fi
     unrule "$allow"; unrule "$deny"
     wait_for 10 "curl works again" reachable example.com
     [ -z "$(app_rules | grep 'port = ')" ] || die "app rules left behind"
@@ -693,9 +703,11 @@ gui-interact)
     reachable www.gnu.org || true
     sleep 3
     screencapture -x "$SHOTS/screen-prompt-gnu.png" || true
+    old="$(json '" ".join(r["id"] for r in s["config"]["rules"])')"
     # Block sits 41 pt from the right and 27 pt from the bottom of the panel.
     swift "$ROOT/scripts/ui-click.swift" Informant Informant 41 27 || die "prompt panel not on screen"
-    blocked() { json '[r for r in s["config"]["rules"] if r["action"]=="block" and "gnu.org" in str(r["target"])][0]["id"]'; }
+    # Another program may have asked first, so any new block counts.
+    blocked() { json '[r for r in s["config"]["rules"] if r["action"]=="block" and r["id"] not in "'"$old"'"][0]["id"]'; }
     wait_for 10 "Block click reached the daemon" blocked
     unrule "$(blocked)"
     say "confirm fail-closed from the alert"
