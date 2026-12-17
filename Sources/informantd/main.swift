@@ -8,8 +8,8 @@
     signal(SIGPIPE, SIG_IGN)
 
     let daemon = Daemon()
-    Daemon.queue.sync { daemon.start() }
-
+    // Before the start, which can take a while: a stop request during it waits for
+    // the end, and then removes the pf rules that were just loaded.
     var signalSources: [DispatchSourceSignal] = []
     for sig in [SIGTERM, SIGINT] {
         signal(sig, SIG_IGN)
@@ -21,6 +21,7 @@
         src.resume()
         signalSources.append(src)
     }
+    Daemon.queue.sync { daemon.start() }
 
     dispatchMain()
 #else

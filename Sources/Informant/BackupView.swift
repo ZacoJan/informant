@@ -70,9 +70,8 @@
             panel.nameFieldStringValue = "Informant \(part.rawValue.lowercased()).json"
             guard panel.runModal() == .OK, let url = panel.url else { return }
             do {
-                try b.fileData().write(to: url, options: .atomic)
-                // Readable by this user only, like the history.
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                let data = try b.fileData()
+                try LogExport.create(url.path).write(contentsOf: data)
             } catch {
                 problem = (error as? ValidationError)?.description ?? error.localizedDescription
             }
@@ -125,7 +124,7 @@
 
         var body: some View {
             let b = pending.backup
-            let warnings = b.warnings
+            let warnings = b.warnings(current: client.config.settings)
             VStack(alignment: .leading, spacing: 10) {
                 Text("Import \"\(AppInfo.cleanName(pending.file, limit: 64))\"?").font(.headline)
                 ForEach(b.summary, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }

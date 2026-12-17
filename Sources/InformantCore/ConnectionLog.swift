@@ -85,10 +85,17 @@ public enum LogFormat: String, CaseIterable, Sendable {
     }
 
     /// Programs and lists choose their own names. A spreadsheet runs a field
-    /// that starts like a formula, so those get an apostrophe in front.
-    static func field(_ s: String) -> String {
-        var s = s
-        if let c = s.unicodeScalars.first, "=+-@\t\r".unicodeScalars.contains(c) { s = "'" + s }
+    /// that starts like a formula, so those get an apostrophe in front. So does what follows a
+    /// semicolon, tab or line break, where some spreadsheets start a new field.
+    static func field(_ raw: String) -> String {
+        var out = String.UnicodeScalarView()
+        var atStart = true
+        for c in raw.unicodeScalars {
+            if atStart, "=+-@\t\r".unicodeScalars.contains(c) { out.append("'") }
+            atStart = ";\t\r\n".unicodeScalars.contains(c)
+            out.append(c)
+        }
+        let s = String(out)
         // By scalar: Swift sees "\r\n" as one character.
         guard s.unicodeScalars.contains(where: { ",\"\r\n".unicodeScalars.contains($0) }) else { return s }
         return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""

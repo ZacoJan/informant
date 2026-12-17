@@ -86,7 +86,10 @@ final class ListedDomainTests: XCTestCase {
             "apple.com", "gateway.icloud.com", "raw.githubusercontent.com", "github.io", "amazonaws.com",
             "s3.eu-west-1.amazonaws.com", "windows.net", "drive.google.com",
         ] { XCTAssertTrue(Domain.isShared(d), d) }
-        for d in ["evil.github.io", "x.workers.dev", "notapple.com", "bad.s3.amazonaws.com", "evil.example"] {
+        for d in [
+            "evil.github.io", "x.workers.dev", "notapple.com", "bad.s3.amazonaws.com", "s3-evil.s3.amazonaws.com",
+            "evil.example",
+        ] {
             XCTAssertFalse(Domain.isShared(d), d)
         }
         let r = FeedParser.read("github.com\nevil.github.io\n").forBlocking()
@@ -98,6 +101,37 @@ final class ListedDomainTests: XCTestCase {
         let s = DomainSet(["evil.example", "a.b.example"])
         for h in ["evil.example", "x.y.evil.example", "a.b.example"] { XCTAssertTrue(s.covers(h), h) }
         for h in ["notevil.example", "example", "b.example", "evil.example.org"] { XCTAssertFalse(s.covers(h), h) }
+    }
+
+    func testOneDomainCannotPushOutOthers() {
+        var n = ListedNames()
+        n.setLists(["l": DomainSet(["evil.example", "c2.example", "late.example"])])
+        func ip(_ i: Int) -> IPAddress { IPAddress(v4: UInt32(0x2D32_0000 + i)) }
+        let t = Date()
+        _ = n.learn(ip: IPAddress("5.5.5.1")!, name: "c2.example", now: t)
+        for i in 0..<5000 {
+            _ = n.learn(ip: ip(i), name: "x\(i).evil.example", ttl: 86400, now: t.addingTimeInterval(Double(i)))
+        }
+        _ = n.learn(ip: IPAddress("5.5.5.2")!, name: "late.example", now: t.addingTimeInterval(5000))
+        XCTAssertTrue(n.sets["l"]!.contains(IPAddress("5.5.5.1")!))
+        XCTAssertTrue(n.sets["l"]!.contains(IPAddress("5.5.5.2")!))
+        XCTAssertTrue(n.sets["l"]!.contains(ip(4999)), "the newest counts")
+        XCTAssertEqual(n.sets["l"]!.v4Count, 258)
+        // Many domains together still stay within the limit.
+        var small = ListedNames(maxPerList: 10, maxPerDomain: 4)
+        small.setLists(["l": DomainSet(["example"])])
+        for i in 0..<100 { _ = small.learn(ip: ip(i * 2), name: "d\(i % 7).example") }
+        XCTAssertEqual(small.sets["l"]!.v4Count, 10)
+    }
+
+    func testSuffixes() {
+        for (host, domain) in [
+            ("evil.github.io", "evil.github.io"), ("a.evil.github.io", "evil.github.io"),
+            ("www.shop.com.vn", "shop.com.vn"), ("shop.com.vn", "shop.com.vn"), ("com.vn", "com.vn"),
+            ("a.b.co.uk", "b.co.uk"), ("x.bucket.s3.eu-west-1.amazonaws.com", "bucket.s3.eu-west-1.amazonaws.com"),
+            ("a.b.example.com", "example.com"),
+        ] { XCTAssertEqual(Domain.registrable(host), domain, host) }
+        for d in ["com.vn", "gov.br", "go.jp", "nhs.uk"] { XCTAssertEqual(domains(d + "\n"), [], d) }
     }
 
     func testListedNames() {
@@ -114,10 +148,12 @@ final class ListedDomainTests: XCTestCase {
         XCTAssertEqual(n.learn(ip: ip("5.5.5.3"), name: "other.example", ttl: 500, now: t), ["b"])
         _ = n.learn(ip: ip("5.5.5.4"), name: "other.example", ttl: 500, now: t)
         XCTAssertEqual(
-            n.sets["b"]?.cidrs.map(\.description), ["5.5.5.3/32", "5.5.5.4/32"], "bounded, oldest first out")
+            n.sets["b"]?.cidrs.map(\.description), ["5.5.5.1/32", "5.5.5.4/32"], "bounded: a domain makes room itself")
         n.setLists(["b": DomainSet(["evil.example", "other.example"])])
         XCTAssertNil(n.sets["a"], "a list turned off")
-        XCTAssertFalse(n.prune(now: t.addingTimeInterval(400)), "kept as long as the DNS answer says")
+        XCTAssertTrue(n.prune(now: t.addingTimeInterval(400)))
+        XCTAssertEqual(
+            n.sets["b"]?.cidrs.map(\.description), ["5.5.5.4/32"], "kept as long as the DNS answer says")
         XCTAssertTrue(n.prune(now: t.addingTimeInterval(600)))
         XCTAssertTrue(n.sets.isEmpty)
     }
@@ -146,7 +182,7 @@ final class ListedDomainTests: XCTestCase {
         own.enabledFeeds = [link.id]
         own.flagOnly = [link.id]
         b.settings = own
-        XCTAssertTrue(b.warnings.contains { $0.contains("Only flags") })
+        XCTAssertTrue(b.warnings().contains { $0.contains("Only flags") })
         let fresh = b.withFreshListIDs().settings!
         XCTAssertEqual(fresh.flagOnly, [fresh.customFeeds[0].id])
     }
@@ -194,6 +230,8 @@ final class ListedDomainTests: XCTestCase {
         )
         XCTAssertTrue(LogFormat.csv.line(entry("a\",\r\nb", ended: nil)).contains(",\"a\"\",\r\nb\","))
         XCTAssertEqual(LogFormat.field("a\r\nb"), "\"a\r\nb\"")
+        XCTAssertEqual(LogFormat.field("a;=1+1;b"), "a;'=1+1;b")
+        XCTAssertEqual(LogFormat.field("a-b=c"), "a-b=c")
         XCTAssertEqual(LogFormat.csv.header.split(separator: ",").count, 15)
         let line = LogFormat.json.line(entry("a\nb", ended: Date(timeIntervalSince1970: 1_765_000_001)))
         XCTAssertEqual(line.filter { $0 == "\n" }.count, 1, "one line each")

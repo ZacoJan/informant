@@ -25,9 +25,9 @@
             client.previewStatistics = sample.statistics
             client.previewLanes = sample.lanes
             let prefs = Preferences(store: nil)
-            prefs.homeCountry = "AU"
+            prefs.homeCountry = "CH"
             let countryPrefs = Preferences(store: nil)
-            countryPrefs.homeCountry = "AU"
+            countryPrefs.homeCountry = "CH"
             countryPrefs.mapColors.mode = .country
             let offline = DaemonClient(preview: true)
             offline.loadPreview(status: nil, config: Config(), flows: [], prompts: [], feeds: [], connected: false)

@@ -23,7 +23,6 @@ public struct ThreatAlerts {
             guard let id = f.verdict.threatList else { continue }
             let key = "\(f.app.identity)|\(id)|\(f.verdict.allowed)"
             if let t = last[key], now.timeIntervalSince(t) < ThreatAlerts.quiet { continue }
-            last[key] = now
             recent.removeAll { now.timeIntervalSince($0) >= ThreatAlerts.window }
             guard recent.count <= ThreatAlerts.maxInWindow else { continue }
             recent.append(now)
@@ -33,6 +32,8 @@ public struct ThreatAlerts {
                         title: "More connections to threat lists", body: "Open Informant to see all of them."))
                 continue
             }
+            // Only once it is shown: others must not be able to crowd it out for an hour.
+            last[key] = now
             let list = lists[id] ?? id
             let ip = f.remote.description
             out.append(

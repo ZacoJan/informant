@@ -196,8 +196,10 @@ final class BackupTests: XCTestCase {
             Rule(action: .allow, target: .network(CIDR("0.0.0.0/0")!)),
             Rule(action: .allow, target: .network(CIDR("1.1.1.1")!)),
         ]
-        let w = b.warnings.joined(separator: "\n")
-        for part in ["\"Mine\"", "example.com", "VPN", "fail-closed", "Allows X to reach everything", "every app"] {
+        let w = b.warnings().joined(separator: "\n")
+        for part in [
+            "\"Mine\"", "example.com", "VPN", "fail-closed", "Allows X (T:x) to reach everything", "every app",
+        ] {
             XCTAssertTrue(w.contains(part), part)
         }
         XCTAssertFalse(w.contains("1.1.1.1"))

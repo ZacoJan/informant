@@ -1,29 +1,38 @@
 #!/usr/bin/env python3
-"""Shrink DB-IP's free IP to City Lite database to the table behind the map.
+"""Shrink DB-IP's free databases to the tables Informant ships.
 
-Usage: make-places.py dbip-city-lite-YYYY-MM.mmdb out.bin
+Usage:
+  make-ip-tables.py countries dbip-country-lite-YYYY-MM.mmdb out.bin
+  make-ip-tables.py places dbip-city-lite-YYYY-MM.mmdb out.bin
 
-Locations are kept per 256 IPv4 addresses (/24) and per IPv6 /40. Towns close
-together in the same state are merged into one place, named after the one with
-the most addresses. That takes the file from 125 MB to about 9 MB.
+countries: the country of every address, exactly as in the database.
+places: the towns behind the map, per 256 IPv4 addresses (/24) and per IPv6 /40.
+Towns close together in the same state are merged into one place, named after
+the one with the most addresses.
 
 Format (little endian):
-  magic  "INFPLAC1"
-  u32    place count, IPv4 range count, IPv6 range count, size of the names
-  per place: 2 bytes country, i16 lat*100, i16 lon*100, u32 start of its name
+  magic  "INFIPTB1"
+  u32    record count, record size, size of the names
+  records: 2 bytes country. For places also i16 lat*100, i16 lon*100, u32 start of its name
   names: per place u8 length + state, u8 length + town (UTF-8)
   IPv4 ranges, then IPv6 ranges. Each is:
-    index, one entry per 64 ranges: u64 block, u32 offset into the data
-    u32 data size, data: per range, varint (block - previous), varint (place + 1, or 0 for none)
-  A block is the first 24 bits (IPv4) or 40 bits (IPv6) of an address. A range
-  runs up to the next one.
+    u8 low address bits left out, u8 key size in bytes
+    u32 range count, u32 data size
+    15 keys: the most common steps from one range to the next
+    index, one entry per 128 ranges: key of the first one, u32 offset into the data
+    data, per range: one byte, high half: which of the 15 values used last in this group
+      (0 = the latest, 15 = none of them: a varint follows), low half: which of the common
+      steps (15 = none of them: u8 shift and a varint follow, after the value)
+  A key is an address without the bits left out. A value is a record number + 1,
+  or 0 for none. A range runs up to the next one.
 """
 import collections
 import struct
 import sys
 
 GRID = 0.5
-GROUP = 64
+GROUP = 128
+RECENT = 15
 V4_BITS, V6_BITS = 24, 40
 
 
@@ -34,15 +43,18 @@ class Database:
         self.b = open(path, "rb").read()
         start = self.b.rfind(b"\xab\xcd\xefMaxMind.com") + 14
         meta = self.decode(start, start)[0]
-        assert meta["ip_version"] == 6 and meta["record_size"] == 28, "unexpected layout"
+        assert meta["ip_version"] == 6 and meta["record_size"] in (24, 28), "unexpected layout"
         self.nodes = meta["node_count"]
-        self.data = self.nodes * 7 + 16
+        self.width = meta["record_size"] // 4
+        self.data = self.nodes * self.width + 16
         self.v4 = 0
         for _ in range(96):
             self.v4 = self.child(self.v4, 0)
 
     def child(self, node, side):
-        b, o = self.b, node * 7
+        b, o = self.b, node * self.width
+        if self.width == 6:
+            return int.from_bytes(b[o + 3 * side:o + 3 * side + 3], "big")
         if side == 0:
             return (b[o + 3] & 0xF0) << 20 | b[o] << 16 | b[o + 1] << 8 | b[o + 2]
         return (b[o + 3] & 0x0F) << 24 | b[o + 4] << 16 | b[o + 5] << 8 | b[o + 6]
@@ -140,7 +152,7 @@ class Places:
 
     def ranges(self, root, width, bits, skip=None):
         """Ranges of blocks; a block with several places gets the one with most addresses."""
-        out, last = [], None
+        out, last = [], -1
         shift = width - bits
         block, share = None, collections.Counter()
 
@@ -152,7 +164,7 @@ class Places:
 
         for first, depth, off in self.db.leaves(root, width, skip):
             found = self.cell(off) if off is not None else None
-            place = -1
+            place = None
             if found:
                 place = found[0]
                 if width == 32:
@@ -185,41 +197,88 @@ def short(text):
     return bytes([len(raw)]) + raw
 
 
-def main():
-    path, out_path = sys.argv[1:3]
-    db = Database(path)
+def family(ranges, left_out, key_size):
+    """Packs (key, value) pairs in address order."""
+    key = lambda n: n.to_bytes(key_size, "little")
+    steps = collections.Counter(b[0] - a[0] for a, b in zip(ranges, ranges[1:]))
+    common = [s for s, _ in steps.most_common(15)]
+    common += [0] * (15 - len(common))
+    code = {s: i for i, s in reversed(list(enumerate(common))) if s}
+    index, data = bytearray(), bytearray()
+    for i, (start, value) in enumerate(ranges):
+        if i % GROUP == 0:
+            index += key(start) + struct.pack("<I", len(data))
+            step, recent = 0, []
+        else:
+            step = code.get(start - ranges[i - 1][0], 15)
+        slot = recent.index(value) if value in recent else 15
+        data.append(slot << 4 | step)
+        if slot == 15:
+            varint(value, data)
+        else:
+            recent.pop(slot)
+        recent = [value] + recent[:RECENT - 1]
+        if step == 15:
+            n = start - ranges[i - 1][0]
+            shift = (n & -n).bit_length() - 1
+            data.append(shift)
+            varint(n >> shift, data)
+    return struct.pack("<BBII", left_out, key_size, len(ranges), len(data)) + b"".join(map(key, common)) + index + data
+
+
+def write(path, records, record_size, names, families):
+    out = b"INFIPTB1" + struct.pack("<III", len(records) // record_size, record_size, len(names)) + records + names
+    out += b"".join(families)
+    open(path, "wb").write(out)
+    print(f"{len(records) // record_size} records, {len(out)} bytes -> {path}")
+
+
+def numbered(families):
+    """Gives the most common values the smallest numbers. None stays 0."""
+    used = collections.Counter(v for f in families for _, v in f if v is not None)
+    order = [v for v, _ in used.most_common()]
+    number = {v: i + 1 for i, v in enumerate(order)}
+    number[None] = 0
+    return order, [[(start, number[v]) for start, v in f] for f in families]
+
+
+def countries(db, out_path):
+    codes = {None: None}
+
+    def code(off):
+        if off not in codes:
+            c = db.decode(db.data + off, db.data)[0].get("country", {}).get("iso_code", "")
+            codes[off] = c if len(c) == 2 else None
+        return codes[off]
+
+    def ranges(root, width, skip=None):
+        out = []
+        for first, _, off in db.leaves(root, width, skip):
+            if not out or out[-1][1] != code(off):
+                out.append((first, code(off)))
+        return out
+
+    order, (v4, v6) = numbered([ranges(db.v4, 32), ranges(0, 128, skip=db.v4)])
+    write(out_path, "".join(order).encode("ascii"), 2, b"", [family(v4, 0, 4), family(v6, 0, 16)])
+
+
+def towns(db, out_path):
     places = Places(db)
-    families = [places.ranges(db.v4, 32, V4_BITS), places.ranges(0, 128, V6_BITS, skip=db.v4)]
-
-    # The most common places get the smallest numbers.
-    used = collections.Counter(p for f in families for _, p in f if p >= 0)
-    order = [p for p, _ in used.most_common()]
-    number = {p: i + 1 for i, p in enumerate(order)}
-    number[-1] = 0
+    order, (v4, v6) = numbered(
+        [places.ranges(db.v4, 32, V4_BITS), places.ranges(0, 128, V6_BITS, skip=db.v4)])
     keys = {i: key for key, i in places.cells.items()}
-
     table, names = bytearray(), bytearray()
     for p in order:
         code, state = keys[p][:2]
         (town, lat, lon), _ = places.towns[p].most_common(1)[0]
         table += code.encode("ascii") + struct.pack("<hhI", lat, lon, len(names))
         names += short(state) + short(town)
+    write(out_path, table, 10, names, [family(v4, 32 - V4_BITS, 4), family(v6, 128 - V6_BITS, 8)])
 
-    out = bytearray(b"INFPLAC1")
-    out += struct.pack("<IIII", len(order), len(families[0]), len(families[1]), len(names))
-    out += table + names
-    for ranges in families:
-        index, data, previous = bytearray(), bytearray(), 0
-        for i, (start, place) in enumerate(ranges):
-            if i % GROUP == 0:
-                index += struct.pack("<QI", start, len(data))
-                previous = start
-            varint(start - previous, data)
-            varint(number[place], data)
-            previous = start
-        out += index + struct.pack("<I", len(data)) + data
-    open(out_path, "wb").write(out)
-    print(f"{len(order)} places, {len(families[0])} + {len(families[1])} ranges, {len(out)} bytes -> {out_path}")
+
+def main():
+    kind, path, out_path = sys.argv[1:4]
+    {"countries": countries, "places": towns}[kind](Database(path), out_path)
 
 
 if __name__ == "__main__":

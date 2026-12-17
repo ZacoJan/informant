@@ -33,8 +33,11 @@ security authorizationdb remove com.informant.daemon.modify >/dev/null 2>&1
 
 if [ "${1:-}" = "--purge" ]; then
     for home in /Users/*; do
-        rm -rf "$home/Library/Application Support/Informant"
-        rm -f "$home/Library/Preferences/com.informant.app.plist"
+        # As the owner, because folders in there can be links to somewhere else.
+        owner="$(stat -f %u "$home")"
+        [ "${owner:-0}" != 0 ] || continue
+        sudo -u "#$owner" rm -rf "$home/Library/Application Support/Informant" \
+            "$home/Library/Preferences/com.informant.app.plist"
     done
 fi
 echo "Informant removed. Networking is unfiltered."

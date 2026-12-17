@@ -153,6 +153,38 @@ public struct CIDRSet: Sendable, Equatable {
         return s
     }
 
+    /// The part that is in both sets, and the part that is only in this one.
+    func split(by other: CIDRSet) -> (common: CIDRSet, rest: CIDRSet) {
+        var common = CIDRSet()
+        var rest = CIDRSet()
+        (common.v4, rest.v4) = CIDRSet.split(v4, other.v4)
+        (common.v6, rest.v6) = CIDRSet.split(v6, other.v6)
+        return (common, rest)
+    }
+
+    private static func split(_ a: [Range], _ b: [Range]) -> ([Range], [Range]) {
+        var common = [Range](), rest = [Range]()
+        var j = 0
+        for r in a {
+            var lo = r.lo
+            while j < b.count, b[j].hi < lo { j += 1 }
+            var k = j
+            var done = false
+            while k < b.count, b[k].lo <= r.hi {
+                if b[k].lo > lo { rest.append(Range(lo: lo, hi: b[k].lo &- .one)) }
+                common.append(Range(lo: max(lo, b[k].lo), hi: min(r.hi, b[k].hi)))
+                if b[k].hi >= r.hi {
+                    done = true
+                    break
+                }
+                lo = b[k].hi &+ .one
+                k += 1
+            }
+            if !done { rest.append(Range(lo: lo, hi: r.hi)) }
+        }
+        return (common, rest)
+    }
+
     static func search(_ ranges: [Range], _ v: U128) -> Bool {
         var lo = 0, hi = ranges.count
         while lo < hi {

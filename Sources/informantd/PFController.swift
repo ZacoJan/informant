@@ -8,12 +8,21 @@
     final class PFController {
         private let log = OSLog(subsystem: "com.informant.daemon", category: "pf")
         private(set) var active = false
-        private(set) var lastError: String?
+        var lastError: String? {
+            let all = [error, appError].compactMap { $0 }
+            return all.isEmpty ? nil : all.joined(separator: "; ")
+        }
+        private var error: String?
+        private var appError: String?
+        /// pf did not take the last change, so `verify` tries again.
+        private var needsRetry = false
         /// How often pf or the anchor had to be restored.
         private(set) var repairs = 0
         private var token: String?
         private var loadedRules: String?
         private var loadedTables: [String: Int] = [:]
+        /// What the table files hold, which pf may not have loaded.
+        private var writtenTables: [String: Int] = [:]
         private var lastPolicy: PolicySnapshot?
         private struct TableFile {
             var path: String
@@ -25,17 +34,19 @@
         /// Rules for single connections; nil until first loaded.
         private var loadedAppRules: String?
 
+        private static let replaced =
+            "pf main ruleset was replaced by other software and does not evaluate anchor \"com.apple/*\"; "
+            + "blocking is unavailable (monitoring still works)"
+
         func start() {
             releaseStaleToken()
             enable()
             guard ensureMainRulesetHasAppleAnchor() else {
-                fail(
-                    "pf main ruleset was replaced by other software and does not evaluate anchor \"com.apple/*\"; "
-                        + "blocking is unavailable (monitoring still works)")
+                fail(PFController.replaced)
                 return
             }
             active = true
-            lastError = nil
+            error = nil
         }
 
         /// Loads rules and tables, changing only what differs. Rules and tables
@@ -43,6 +54,13 @@
         func apply(_ policy: PolicySnapshot) {
             lastPolicy = policy
             guard active else { return }
+            needsRetry = false
+            if policy.panic {
+                // Removing everything needs no room in pf and no files, so little can go wrong.
+                guard flushAnchor() else { return failedLoad("removing the rules failed") }
+                error = nil
+                return
+            }
             var errors = [String]()
             var files: [String: TableFile] = [:]
             func write(_ tables: [String: [CIDR]]) -> Bool {
@@ -51,12 +69,15 @@
                     let text = PFCompiler.tableFile(cidrs)
                     let path = Paths.tables + "/\(name).txt"
                     let hash = text.hashValue
-                    if loadedTables[name] != hash || !FileManager.default.fileExists(atPath: path) {
+                    if writtenTables[name] != hash || !FileManager.default.fileExists(atPath: path) {
+                        writtenTables[name] = nil
                         do { try FileSecurity.writeAtomically(Data(text.utf8), to: path) } catch {
                             errors.append("writing table \(name) failed: \(error)")
+                            needsRetry = true
                             ok = false
                             continue
                         }
+                        writtenTables[name] = hash
                     }
                     files[name] = TableFile(path: path, hash: hash, empty: cidrs.isEmpty)
                 }
@@ -91,10 +112,10 @@
 
             let rules = PFCompiler.rules(for: policy, tableDirectory: Paths.tables)
             if rules != loadedRules {
-                let r = pfctl(["-a", PFCompiler.anchor, "-f", "-"], input: Data(rules.utf8))
+                let r = load(rules, failOpen: policy.enforcement == .failOpen)
                 guard r.status == 0 else {
-                    fail("loading anchor failed: \(String(decoding: r.output.prefix(400), as: UTF8.self))")
-                    return
+                    return failedLoad(
+                        "loading anchor failed: \(String(decoding: r.output.prefix(400), as: UTF8.self))")
                 }
                 loadedRules = rules
                 loadedTables = files.mapValues(\.hash)
@@ -105,36 +126,95 @@
                 }
             } else {
                 for (name, f) in files where loadedTables[name] != f.hash {
-                    let r =
-                        f.empty
-                        ? pfctl(["-a", PFCompiler.anchor, "-t", name, "-T", "flush"])
-                        : pfctl(["-a", PFCompiler.anchor, "-t", name, "-T", "replace", "-f", f.path])
+                    let replace = ["-a", PFCompiler.anchor, "-t", name, "-T", "replace", "-f", f.path]
+                    var r = f.empty ? flushTable(name) : pfctl(replace)
+                    if r.status != 0, !f.empty {
+                        // pf adds the new entries before it removes the old ones, and may lack room for both.
+                        flushTable(name)
+                        r = pfctl(replace)
+                    }
                     if r.status == 0 {
                         loadedTables[name] = f.hash
                     } else {
+                        needsRetry = true
                         errors.append(
                             "updating table \(name) failed: \(String(decoding: r.output.prefix(300), as: UTF8.self))")
                     }
                 }
             }
-            if errors.isEmpty { lastError = nil } else { fail(errors.joined(separator: "; ")) }
+            if errors.isEmpty { error = nil } else { fail(errors.joined(separator: "; ")) }
+        }
+
+        /// Loads the rules with their tables. pf keeps the old tables until the new ones are complete.
+        /// If it lacks room for both, the long lists are emptied first, and for fail-open the old
+        /// rules are removed if need be: they may be the ones that block everything.
+        private func load(_ rules: String, failOpen: Bool) -> Subprocess.Result {
+            func attempt() -> Subprocess.Result {
+                pfctl(["-a", PFCompiler.anchor, "-f", "-"], input: Data(rules.utf8))
+            }
+            var r = attempt()
+            guard r.status != 0 else { return r }
+            for name in PFCompiler.Table.long { flushTable(name) }
+            r = attempt()
+            if r.status != 0, failOpen, loadedRules.map(PFCompiler.blocksByDefault) ?? true, flushAnchor() {
+                r = attempt()
+            }
+            return r
+        }
+
+        @discardableResult
+        private func flushTable(_ name: String) -> Subprocess.Result {
+            loadedTables[name] = nil
+            return pfctl(["-a", PFCompiler.anchor, "-t", name, "-T", "flush"])
+        }
+
+        /// Removes the rules and tables. The rules for single connections stay.
+        private func flushAnchor() -> Bool {
+            let r = pfctl(["-a", PFCompiler.anchor, "-F", "all"])
+            // An anchor that never held rules cannot be flushed; that is fine.
+            guard r.status == 0 || !anchorIsLoaded() else { return false }
+            loadedRules = nil
+            loadedTables = [:]
+            return true
+        }
+
+        private func anchorIsLoaded() -> Bool {
+            let rules = pfctl(["-a", PFCompiler.anchor, "-s", "rules"])
+            return String(decoding: rules.output, as: UTF8.self).contains(PFCompiler.Table.essential)
+        }
+
+        private func failedLoad(_ message: String) {
+            needsRetry = true
+            fail(message)
         }
 
         /// Loads the rules for single connections. Returns false if pf refused them.
         @discardableResult
         func applyOverrides(_ overrides: [AppOverride]) -> Bool {
             guard active else { return false }
-            let text = PFCompiler.appRules(overrides)
-            guard text != loadedAppRules else { return true }
+            let (kept, dropped) = PFCompiler.fitting(overrides)
+            let text = PFCompiler.appRules(kept)
+            let tooMany =
+                dropped.isEmpty
+                ? nil
+                : "too many connections to apply every app rule: "
+                    + dropped.map { "\($0.value) of \($0.key) are not covered" }.sorted().prefix(3)
+                    .joined(separator: ", ")
+            guard text != loadedAppRules else {
+                appError = tooMany
+                return true
+            }
             let r =
                 text.isEmpty
                 ? pfctl(["-a", PFCompiler.appAnchor, "-F", "rules"])
                 : pfctl(["-a", PFCompiler.appAnchor, "-f", "-"], input: Data(text.utf8))
             // An anchor that never held rules cannot be flushed; that is fine.
             guard r.status == 0 || text.isEmpty else {
-                fail("loading app rules failed: \(String(decoding: r.output.prefix(400), as: UTF8.self))")
+                appError = "loading app rules failed: \(String(decoding: r.output.prefix(400), as: UTF8.self))"
+                os_log("%{public}@", log: log, type: .error, appError ?? "")
                 return false
             }
+            appError = tooMany
             loadedAppRules = text
             return true
         }
@@ -145,9 +225,16 @@
                 // The main ruleset may have come back since start().
                 if ensureMainRulesetHasAppleAnchor(allowLoad: false) {
                     active = true
-                    lastError = nil
+                    error = nil
+                    loadedRules = nil
+                    loadedAppRules = nil
                     if let p = lastPolicy { apply(p) }
                 }
+                return
+            }
+            guard ensureMainRulesetHasAppleAnchor() else {
+                active = false
+                fail(PFController.replaced)
                 return
             }
             let info = String(decoding: pfctl(["-s", "info"]).output, as: UTF8.self)
@@ -158,10 +245,10 @@
                 token = nil
                 enable()
             }
+            if needsRetry, let p = lastPolicy { apply(p) }
             // In panic mode the anchor is empty on purpose.
             guard loadedRules != nil, lastPolicy?.panic == false else { return }
-            let current = String(decoding: pfctl(["-a", PFCompiler.anchor, "-s", "rules"]).output, as: UTF8.self)
-            if !current.contains(PFCompiler.Table.essential) {
+            if !anchorIsLoaded() {
                 os_log("Informant anchor was flushed by something else; reloading", log: log, type: .error)
                 repairs += 1
                 loadedRules = nil
@@ -197,10 +284,8 @@
         /// Removes all Informant rules (clean shutdown in fail-open mode).
         func flush() {
             _ = pfctl(["-a", PFCompiler.appAnchor, "-F", "rules"])
-            _ = pfctl(["-a", PFCompiler.anchor, "-F", "all"])
             loadedAppRules = nil
-            loadedRules = nil
-            loadedTables = [:]
+            _ = flushAnchor()
         }
 
         func releaseToken() {
@@ -264,7 +349,7 @@
         }
 
         private func fail(_ message: String) {
-            lastError = message
+            error = message
             os_log("%{public}@", log: log, type: .error, message)
         }
 

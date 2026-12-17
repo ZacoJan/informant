@@ -9,10 +9,15 @@
         private var db: OpaquePointer?
         private let queue = DispatchQueue(label: "informant.history")
         private let retentionDays = 7
-        /// Flows already stored, as they were then. A flow is reported on every
+        /// Flows already stored, with a hash of how they were then. A flow is reported on every
         /// state change, and again when the user approves or blocks it.
-        private var recorded = [UInt64: String]()
+        private var recorded = [UInt64: Int]()
         private var pruneTimer: DispatchSourceTimer?
+        /// When the user last cleared the history. The daemon still knows older connections.
+        private var clearedAt = Date.distantPast
+        /// Any program of this user can change the file, for example so that reading it never
+        /// ends. SQLite stops work that runs past this time.
+        private var deadline = Date.distantFuture
 
         /// Opens the saved history for reading only, for the command line.
         init(readingOnly: Void) {
@@ -23,6 +28,22 @@
                 return
             }
             sqlite3_busy_timeout(db, 5000)
+            stopAtDeadline()
+        }
+
+        private func stopAtDeadline() {
+            exec("PRAGMA trusted_schema=OFF")
+            sqlite3_progress_handler(
+                db, 100_000,
+                { store in
+                    Unmanaged<HistoryStore>.fromOpaque(store!).takeUnretainedValue().deadline < Date() ? 1 : 0
+                }, Unmanaged.passUnretained(self).toOpaque())
+        }
+
+        /// Work on `queue` keeps the store alive, so nothing uses the database any more.
+        deinit {
+            pruneTimer?.cancel()
+            sqlite3_close(db)
         }
 
         private static var directory: URL {
@@ -44,7 +65,11 @@
                     == SQLITE_OK
             else { db = nil; return }
             if !inMemory { chmod(path, 0o600) }
+            stopAtDeadline()
+            deadline = Date().addingTimeInterval(20)
             exec("PRAGMA journal_mode=WAL")
+            // Does nothing to the table of that name.
+            exec("DROP VIEW IF EXISTS flows")
             exec(
                 """
                 CREATE TABLE IF NOT EXISTS flows (
@@ -57,6 +82,7 @@
             }
             exec("CREATE INDEX IF NOT EXISTS flows_time ON flows(time)")
             exec("CREATE INDEX IF NOT EXISTS flows_id ON flows(id)")
+            clearedAt = Date(timeIntervalSince1970: Double(number("PRAGMA user_version")) * 60)
             let t = DispatchSource.makeTimerSource(queue: queue)
             t.schedule(deadline: .now(), repeating: .seconds(3600), leeway: .seconds(60))
             t.setEventHandler { [weak self] in self?.prune() }
@@ -69,7 +95,10 @@
             guard !flows.isEmpty else { return }
             queue.async { [weak self] in
                 guard let self = self, let db = self.db else { return }
-                if self.recorded.count > 100_000 { self.recorded.removeAll() }
+                let flows = flows.filter { $0.time >= self.clearedAt }
+                guard !flows.isEmpty else { return }
+                self.deadline = Date().addingTimeInterval(20)
+                if self.recorded.count > 20_000 { self.recorded.removeAll() }
                 var insert: OpaquePointer?
                 var update: OpaquePointer?
                 defer {
@@ -89,6 +118,7 @@
                     let reason = f.verdict.reason.text(lists: lists)
                     // Everything about a connection that can change later.
                     let state = "\(f.state == .closed)|\(reason)|\(f.hostname ?? "")|\(f.verdict.flaggedBy ?? "")"
+                        .hashValue
                     let before = self.recorded.updateValue(state, forKey: f.id)
                     guard before != state else { continue }
                     if before == nil {
@@ -149,6 +179,7 @@
         func exportLog(hours: Double, scope: LogScope, format: LogFormat, to file: FileHandle) throws -> Int {
             try queue.sync {
                 guard let db = db else { throw ValidationError("The connection history could not be opened.") }
+                deadline = Date().addingTimeInterval(300)
                 var stmt: OpaquePointer?
                 defer { sqlite3_finalize(stmt) }
                 let sql =
@@ -191,6 +222,7 @@
             queue.async { [weak self] in
                 var out: [MapPlace: DecisionCounts] = [:]
                 guard let db = self?.db else { return onMainRunLoop { completion(out) } }
+                self?.deadline = Date().addingTimeInterval(30)
                 var stmt: OpaquePointer?
                 let sql =
                     "SELECT remote, country, allowed, reason, COUNT(*) FROM flows WHERE time > ? AND country IS NOT NULL GROUP BY remote, country, allowed, reason"
@@ -217,6 +249,7 @@
             queue.async { [weak self] in
                 var out = [PastContact]()
                 var stmt: OpaquePointer?
+                self?.deadline = Date().addingTimeInterval(30)
                 let sql =
                     "SELECT app_name, app, remote, host, MAX(time), COUNT(*) FROM flows WHERE time > ? AND allowed = 1 AND list IS NULL GROUP BY app, remote, host ORDER BY MAX(time) DESC LIMIT 100000"
                 if let db = self?.db, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
@@ -242,6 +275,7 @@
         /// Deletes what is too old. Runs on `queue`, from the hourly timer.
         private func prune() {
             guard let db = db else { return }
+            deadline = Date().addingTimeInterval(60)
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, "DELETE FROM flows WHERE time < ?", -1, &stmt, nil) == SQLITE_OK {
                 sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970 - Double(retentionDays) * 86400)
@@ -252,11 +286,25 @@
 
         func clear() {
             queue.async { [weak self] in
-                self?.exec("DELETE FROM flows")
+                guard let self = self else { return }
+                self.clearedAt = Date()
+                self.deadline = Date().addingTimeInterval(300)
+                self.exec("DELETE FROM flows")
+                // In minutes: the number has 32 bits.
+                self.exec("PRAGMA user_version=\(Int(self.clearedAt.timeIntervalSince1970 / 60) + 1)")
                 // Otherwise the old rows stay in the file until they are overwritten.
-                self?.exec("VACUUM")
-                self?.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+                self.exec("VACUUM")
+                self.exec("PRAGMA wal_checkpoint(TRUNCATE)")
             }
+        }
+
+        private func number(_ sql: String) -> Int64 {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, sqlite3_step(stmt) == SQLITE_ROW else {
+                return 0
+            }
+            return sqlite3_column_int64(stmt, 0)
         }
 
         private func exec(_ sql: String) {

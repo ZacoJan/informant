@@ -213,7 +213,7 @@ apps)
     for _ in 1 2 3 4 5; do
         if long_download; then die "a 4 second download got through"; fi
     done
-    # For information: pf learns of a connection only after it has started (see README).
+    # For information: pf learns of a connection only after it has started (see docs/GUIDE.md).
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         curl -s -o /dev/null -m 6 -w '%{http_code} after %{time_total} s\n' https://example.com || true
     done
@@ -750,7 +750,12 @@ gui-interact)
     blocked() { json '[r for r in s["config"]["rules"] if r["action"]=="block" and r["id"] not in "'"$old"'"][0]["id"]'; }
     sleep 1
     screencapture -x "$SHOTS/screen-after-block.png" || true
-    wait_for 10 "Block click reached the daemon" blocked
+    if ! (wait_for 10 "Block click reached the daemon" blocked); then
+        # Tells a lost click from a button that does not work at all.
+        swift "$ROOT/scripts/ui-click.swift" Informant Informant 41 27 || true
+        (wait_for 5 "second Block click" blocked) && echo "only the first click was lost"
+        die "Block click did not reach the daemon"
+    fi
     unrule "$(blocked)"
     say "confirm fail-closed from the alert"
     ids="$(add_safety_allows)"

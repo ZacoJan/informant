@@ -16,11 +16,11 @@ final class TrafficArrowTests: XCTestCase {
     }
 
     func testGoesTheShortWayAcrossThePacific() {
-        let sydney = P(x: 700, y: 260), us = P(x: 170, y: 120)
-        let t = TrafficArrow(from: sydney, to: us, mapWidth: 760, mapHeight: 380)
+        let east = P(x: 700, y: 260), us = P(x: 170, y: 120)
+        let t = TrafficArrow(from: east, to: us, mapWidth: 760, mapHeight: 380)
         XCTAssertEqual(t.point(at: 1).x, 930, accuracy: 0.001)
         XCTAssertEqual(t.shifts, [0, -760], "the second copy lands on the country")
-        let back = TrafficArrow(from: us, to: sydney, mapWidth: 760, mapHeight: 380)
+        let back = TrafficArrow(from: us, to: east, mapWidth: 760, mapHeight: 380)
         XCTAssertEqual(back.point(at: 1).x, -60, accuracy: 0.001)
         XCTAssertEqual(back.shifts, [0, 760])
     }

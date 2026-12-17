@@ -5,7 +5,9 @@
     import Security
 
     /// `Informant --cli <command>`: a command-line client for informantd. It
-    /// passes the same checks as the app. Protected changes need sudo.
+    /// passes the same checks as the app. Everything except `status`, `log` and
+    /// `render` needs sudo: any program can run this, and could otherwise answer
+    /// its own prompt or read what others connect to.
     ///
     ///   status                                 daemon status as JSON
     ///   snapshot [flows]                       full snapshot as JSON
@@ -27,6 +29,9 @@
     enum CLI {
         static func main(_ args: [String]) -> Int32 {
             guard let cmd = args.first else { return usage() }
+            guard geteuid() == 0 || ["status", "log", "render"].contains(cmd) || needsAdmin(cmd, args) else {
+                return fail("\(cmd) needs sudo")
+            }
             switch cmd {
             case "render":
                 guard args.count == 2 else { return usage() }
@@ -124,6 +129,12 @@
             }
         }
 
+        /// Requests the daemon itself refuses without an administrator.
+        private static func needsAdmin(_ cmd: String, _ args: [String]) -> Bool {
+            guard ["request", "request-forged-auth"].contains(cmd), args.count == 2 else { return false }
+            return (try? IPC.decode(DaemonRequest.self, from: Data(args[1].utf8)))?.requiresAuthorization == true
+        }
+
         private static func answerPrompt(matching match: String, decision: PromptDecision, timeout: TimeInterval)
             -> Int32
         {
@@ -150,7 +161,10 @@
                 if case .snapshot(let s)? = conn.send(.snapshot(flowLimit: 0)) { s.prompts.forEach(consider) }
                 if found.wait(timeout: .now() + 1) == .success { break }
             }
-            guard let p = prompt else { return fail("no matching prompt within \(Int(timeout)) s") }
+            lock.lock()
+            let match = prompt
+            lock.unlock()
+            guard let p = match else { return fail("no matching prompt within \(timeout) s") }
             printJSON(p)
             guard let resp = conn.send(.answerPrompt(id: p.id, decision: decision)) else { return fail("no reply") }
             return print(resp)

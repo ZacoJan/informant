@@ -20,16 +20,50 @@ public struct AppInfo: Hashable, Codable, Sendable {
         self.pid = pid
     }
 
-    /// Keeps printable characters only, drops text-direction overrides and
-    /// truncates to `limit`. Programs choose their own names, and these
-    /// names appear in prompts.
+    /// Keeps only what can be seen and truncates to `limit`. Programs choose their own names,
+    /// and these names appear in prompts: no line breaks, invisible characters, text-direction
+    /// overrides or piles of accents.
     public static func cleanName(_ s: String, limit: Int = 32) -> String {
-        let printable = s.unicodeScalars.filter {
-            $0.value >= 0x20 && !(0x7f...0x9f).contains($0.value)
-                && !(0x200e...0x200f).contains($0.value) && !(0x202a...0x202e).contains($0.value)
-                && !(0x2066...0x2069).contains($0.value)
+        var out = String.UnicodeScalarView()
+        var kept = 0
+        var marks = 0
+        for c in s.unicodeScalars {
+            guard kept < limit else { break }
+            var c = c
+            switch c.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .unassigned, .surrogate:
+                continue
+            case .spaceSeparator: c = " "
+            case .nonspacingMark, .enclosingMark, .spacingMark:
+                marks += 1
+                if marks > 2 { continue }
+            default: marks = 0
+            }
+            // Braille "blank" is a symbol that shows nothing.
+            if c.properties.isDefaultIgnorableCodePoint || c.value == 0x2800 { continue }
+            out.append(c)
+            kept += 1
         }
-        return String(String.UnicodeScalarView(printable.prefix(max(0, limit))))
+        return String(out)
+    }
+
+    /// Whether an identity, which can be a path with any name in it, is free of control
+    /// characters and text-direction overrides.
+    static func isValidIdentity(_ s: String) -> Bool {
+        !s.isEmpty && s.unicodeScalars.count <= 1024
+            && s.unicodeScalars.allSatisfy {
+                $0.value >= 0x20 && !(0x7f...0x9f).contains($0.value)
+                    && !(0x200e...0x200f).contains($0.value) && !(0x202a...0x202e).contains($0.value)
+                    && !(0x2066...0x2069).contains($0.value)
+            }
+    }
+
+    /// Who signed it and under which name, or where an unsigned program is. Unlike
+    /// `displayName`, which is the name of the app's folder, a program cannot choose this freely.
+    public var origin: String {
+        let id = AppInfo.cleanName(String(identity.split(separator: ":", maxSplits: 1).last ?? ""), limit: 200)
+        guard signed else { return "Unsigned · " + (path.isEmpty ? id : AppInfo.cleanName(path, limit: 1024)) }
+        return (teamID.map { "Signed · Team \(AppInfo.cleanName($0)) · " } ?? "Signed by Apple · ") + id
     }
 
     /// A readable name from an identity: "apple:com.apple.Safari" gives "Safari".

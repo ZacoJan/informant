@@ -85,14 +85,14 @@ final class LiveTrafficTests: XCTestCase {
         for bad in ["", "#12345", "#1234567", "#+12345", "zzzzzz"] { XCTAssertNil(HexColor(hex: bad), bad) }
 
         var c = MapColors()
-        XCTAssertEqual(c.color(.inbound, country: "AU"), MapColors.defaultInbound)
+        XCTAssertEqual(c.color(.inbound, country: "GB"), MapColors.defaultInbound)
         let purple = HexColor(hex: "#800080")!
         c.set(purple, .inbound, country: "DE")
         XCTAssertEqual(c.mode, .country, "choosing a country colour switches it on")
         XCTAssertEqual(c.color(.inbound, country: "DE"), purple)
         XCTAssertEqual(c.color(.outbound, country: "DE"), c.outbound)
-        XCTAssertEqual(c.color(.outbound, country: "AU").hex, "#257de0")
-        XCTAssertNotEqual(c.color(.inbound, country: "AU"), c.color(.outbound, country: "AU"))
+        XCTAssertEqual(c.color(.outbound, country: "GB").hex, "#257de0")
+        XCTAssertNotEqual(c.color(.inbound, country: "GB"), c.color(.outbound, country: "GB"))
         XCTAssertEqual(c.color(.inbound, country: "FR"), c.inbound, "other countries use the direction")
         XCTAssertEqual(try JSONDecoder().decode(MapColors.self, from: JSONEncoder().encode(c)), c)
     }
@@ -176,15 +176,15 @@ final class LiveTrafficTests: XCTestCase {
 
     func testTimeZonePlace() {
         let table =
-            "# comment\nAU\t-3352+15113\tAustralia/Sydney\tNew South Wales\nUS\t+404251-0740023\tAmerica/New_York\n"
-        let s = TimeZonePlace.coordinate(zone: "Australia/Sydney", table: table)!
-        XCTAssertEqual(s.lat, -33.867, accuracy: 0.01)
-        XCTAssertEqual(s.lon, 151.217, accuracy: 0.01)
+            "# comment\nCH\t+4723+00832\tEurope/Zurich\tSwiss time\nUS\t+404251-0740023\tAmerica/New_York\n"
+        let s = TimeZonePlace.coordinate(zone: "Europe/Zurich", table: table)!
+        XCTAssertEqual(s.lat, 47.383, accuracy: 0.01)
+        XCTAssertEqual(s.lon, 8.533, accuracy: 0.01)
         let n = TimeZonePlace.coordinate(zone: "America/New_York", table: table)!
         XCTAssertEqual(n.lat, 40.714, accuracy: 0.01)
         XCTAssertEqual(n.lon, -74.006, accuracy: 0.01)
         XCTAssertNil(TimeZonePlace.coordinate(zone: "Mars/Base", table: table))
-        for bad in ["", "+", "+12+13", "3352+15113", "-33x2+15113", "+9900+00000"] {
+        for bad in ["", "+", "+12+13", "4723+00832", "-47x3+00832", "+9900+00000"] {
             XCTAssertNil(TimeZonePlace.parse(bad), bad)
         }
     }

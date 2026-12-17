@@ -35,7 +35,9 @@
             case -1: state = .established  // connected UDP
             case 2, 3: state = .connecting
             case 4: state = .established
-            case 0, 5, 6, 7, 8, 9, 10: state = .closed
+            // Half closed: one side can still send, so its rules must stay.
+            case 5, 6, 7, 8, 9: state = .established
+            case 0, 10: state = .closed
             default: state = .other
             }
             key =
@@ -119,7 +121,8 @@
             poll()
         }
 
-        private var pollBuffer = [inf_socket_t](repeating: inf_socket_t(), count: 16384)
+        /// Only the fallback needs these 2.5 MB.
+        private lazy var pollBuffer = [inf_socket_t](repeating: inf_socket_t(), count: 16384)
 
         private func poll() {
             let capacity = Int32(pollBuffer.count)

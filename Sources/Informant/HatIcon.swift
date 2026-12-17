@@ -11,35 +11,37 @@
             case outline
         }
 
-        /// The hat's bounds in the drawing.
-        private static let box = CGRect(x: 60, y: 230, width: 904, height: 552)
+        /// Tipped forward, as in the icon.
+        private static let tilt = CGAffineTransform(rotationAngle: 10 * .pi / 180)
 
         private static let crown = path(
-            [262, 566],
+            [270, 600],
             [
-                [270, 430, 290, 310, 340, 256], [384, 210, 454, 244, 512, 280], [570, 244, 640, 210, 684, 256],
-                [734, 310, 754, 430, 762, 566], [610, 612, 414, 612, 262, 566],
+                [274, 500, 288, 388, 326, 316], [344, 280, 384, 268, 428, 280], [478, 294, 520, 296, 566, 272],
+                [620, 244, 690, 244, 722, 292], [762, 356, 776, 470, 786, 586], [640, 634, 420, 644, 270, 600],
             ])
         private static let band = path(
-            [262, 566],
+            [270, 600],
             [
-                [414, 612, 610, 612, 762, 566], [762, 566, 768, 656, 768, 656], [610, 704, 414, 704, 256, 656],
+                [420, 644, 640, 634, 786, 586], [786, 586, 792, 634, 792, 634], [640, 684, 420, 694, 266, 648],
             ])
         private static let brim = path(
-            [256, 656],
+            [266, 648],
             [
-                [414, 704, 610, 704, 768, 656], [836, 640, 900, 628, 944, 636], [968, 641, 966, 664, 946, 676],
-                [830, 748, 680, 782, 512, 782], [344, 782, 194, 748, 78, 676], [58, 664, 56, 641, 80, 636],
-                [124, 628, 188, 640, 256, 656],
+                [420, 694, 640, 684, 792, 634], [868, 634, 938, 654, 990, 694], [1012, 714, 996, 732, 966, 730],
+                [850, 722, 720, 790, 520, 792], [326, 794, 150, 742, 42, 634], [22, 608, 40, 592, 68, 602],
+                [132, 626, 200, 640, 266, 648],
             ])
+
+        private static let box = crown.boundingBoxOfPath.union(brim.boundingBoxOfPath)
 
         private static func path(_ start: [CGFloat], _ curves: [[CGFloat]]) -> CGPath {
             let p = CGMutablePath()
-            p.move(to: CGPoint(x: start[0], y: start[1]))
+            p.move(to: CGPoint(x: start[0], y: start[1]), transform: tilt)
             for c in curves {
                 p.addCurve(
                     to: CGPoint(x: c[4], y: c[5]), control1: CGPoint(x: c[0], y: c[1]),
-                    control2: CGPoint(x: c[2], y: c[3]))
+                    control2: CGPoint(x: c[2], y: c[3]), transform: tilt)
             }
             p.closeSubpath()
             return p

@@ -94,10 +94,14 @@
             guard !path.isEmpty else { return "pid \(pid)" }
             // Use the outermost .app name, so helper processes show their app's name.
             let comps = path.split(separator: "/")
-            if let app = comps.first(where: { $0.hasSuffix(".app") }) {
-                return AppInfo.cleanName(String(app.dropLast(4)), limit: 64)
+            func named(_ s: String) -> String {
+                let name = AppInfo.cleanName(s, limit: 64)
+                return name.allSatisfy(\.isWhitespace) ? "(no name)" : name
             }
-            return AppInfo.cleanName(String(comps.last ?? Substring(path)), limit: 64)
+            if let app = comps.first(where: { $0.hasSuffix(".app") }) {
+                return named(String(app.dropLast(4)))
+            }
+            return named(String(comps.last ?? Substring(path)))
         }
     }
 #endif

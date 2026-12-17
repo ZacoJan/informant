@@ -157,8 +157,11 @@ public struct DNSRecord: Equatable, Sendable {
     public var ip: IPAddress
     public var ttl: UInt32
     public var name: String
+    /// The DNS server that said so.
+    public var server: IPAddress?
 
-    public init(ip: IPAddress, ttl: UInt32 = 0, name: String) {
+    public init(ip: IPAddress, ttl: UInt32 = 0, name: String, server: IPAddress? = nil) {
+        self.server = server
         self.ip = ip
         self.ttl = ttl
         self.name = name
@@ -169,19 +172,20 @@ public struct DNSRecord: Equatable, Sendable {
 public enum HelperProtocol {
     public static let maxLineLength = 600
 
-    /// "A <ip> <ttl> <hostname>"
-    public static func dnsLine(ip: IPAddress, ttl: UInt32, name: String) -> String {
-        "A \(ip) \(ttl) \(name)\n"
+    /// "A <ip> <ttl> <DNS server> <hostname>"
+    public static func dnsLine(ip: IPAddress, ttl: UInt32, server: IPAddress, name: String) -> String {
+        "A \(ip) \(ttl) \(server) \(name)\n"
     }
 
-    public static func parseDNSLine(_ line: Substring) -> (IPAddress, UInt32, String)? {
+    public static func parseDNSLine(_ line: Substring) -> DNSRecord? {
         guard line.utf8.count <= maxLineLength else { return nil }
         let parts = line.split(separator: " ", omittingEmptySubsequences: false)
-        guard parts.count == 4, parts[0] == "A",
+        guard parts.count == 5, parts[0] == "A",
             let ip = IPAddress(String(parts[1])),
             parts[2].utf8.count <= 10, let ttl = UInt32(parts[2]),
-            let name = Domain.normalize(String(parts[3]))
+            let server = IPAddress(String(parts[3])),
+            let name = Domain.normalize(String(parts[4]))
         else { return nil }
-        return (ip, ttl, name)
+        return DNSRecord(ip: ip.unmapped, ttl: ttl, name: name, server: server.unmapped)
     }
 }

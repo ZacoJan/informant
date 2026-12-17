@@ -54,6 +54,48 @@ final class AuditTests: XCTestCase {
         XCTAssertEqual(AppInfo.cleanName(String(repeating: "x", count: 100), limit: 64).count, 64)
         XCTAssertEqual(AppInfo.cleanName("Café 🚀"), "Café 🚀")
         XCTAssertEqual(AppInfo.cleanName("x", limit: -1), "")
+        XCTAssertEqual(AppInfo.cleanName("Safari\u{2028}Signed by Apple"), "SafariSigned by Apple")
+        XCTAssertEqual(AppInfo.cleanName("\u{200B}\u{2060}\u{FEFF}\u{3164}\u{061C}\u{AD}\u{E0041}\u{2800}"), "")
+        XCTAssertEqual(AppInfo.cleanName("e" + String(repeating: "\u{301}", count: 60)).unicodeScalars.count, 3)
+        XCTAssertEqual(AppInfo.cleanName("a\u{2003}b"), "a b")
+        XCTAssertTrue(AppInfo.isValidIdentity("path:/Users/me/👩\u{200D}💻/tool"))
+        XCTAssertFalse(AppInfo.isValidIdentity("path:/a\u{202E}b"))
+    }
+
+    func testPromptsShowWhereAProgramReallyComesFrom() {
+        func app(_ id: String, _ path: String, _ team: String?, _ signed: Bool) -> String {
+            AppInfo(identity: id, displayName: "Google Chrome", path: path, teamID: team, signed: signed, pid: 1).origin
+        }
+        XCTAssertEqual(
+            app("ABCDE12345:org.python.python", "/tmp/Google Chrome.app/x", "ABCDE12345", true),
+            "Signed · Team ABCDE12345 · org.python.python")
+        XCTAssertEqual(app("apple:com.apple.curl", "/usr/bin/curl", nil, true), "Signed by Apple · com.apple.curl")
+        XCTAssertEqual(app("path:/tmp/a/x", "/tmp/a/x", nil, false), "Unsigned · /tmp/a/x")
+    }
+
+    func testImportWarnsAboutWhatOpensAlmostEverything() {
+        func rule(_ t: RuleTarget, _ app: String? = nil, _ name: String? = nil) -> Rule {
+            Rule(action: .allow, target: t, appIdentity: app, appName: name, appOnly: app != nil)
+        }
+        var b = Backup()
+        b.rules = (1..<200).map { rule(.network(CIDR("\($0).0.0.0/9")!)) }
+        XCTAssertEqual(b.warnings(), ["Together, its rules allow a large part of the internet."])
+        b.rules = [
+            rule(.domain("com")), rule(.any, "path:/Users/me/.cache/evil", "Safari"), rule(.domain("a.example")),
+        ]
+        XCTAssertEqual(
+            b.warnings(),
+            [
+                "Allows every app to reach com.",
+                "Allows Safari (path:/Users/me/.cache/evil) to reach \(RuleTarget.any).",
+            ])
+        var old = Settings()
+        old.mode = .ask
+        old.blockedCountries = ["RU"]
+        b = Backup()
+        b.settings = Settings()
+        XCTAssertTrue(b.warnings(current: old).contains { $0.hasPrefix("Stops blocking 1 countries") })
+        XCTAssertTrue(b.warnings(current: b.settings).isEmpty)
     }
 
     func testRecentKeysForgetsOldest() {
@@ -180,7 +222,9 @@ final class AuditTests: XCTestCase {
         XCTAssertEqual(prefix("10.1.2.3", 1), 8)
         XCTAssertEqual(prefix("192.168.1.5", 24), 24)
         XCTAssertEqual(prefix("100.101.1.1", 10), 10)
-        XCTAssertEqual(prefix("100.101.1.1", 4), 8)
+        XCTAssertEqual(prefix("100.101.1.1", 4), 10)
+        XCTAssertEqual(prefix("172.16.5.5", 8), 12)
+        XCTAssertEqual(prefix("192.168.1.5", 8), 16)
         XCTAssertEqual(prefix("2a02:6b8::5", 16), 56)
         XCTAssertEqual(prefix("2a02:6b8::5", 64), 64)
         XCTAssertEqual(prefix("fd00::5", 8), 48)
@@ -453,16 +497,116 @@ final class AuditTests: XCTestCase {
         }
     }
 
+    func testAnAppWithManyConnectionsCannotPushOutOtherAppRules() {
+        func o(_ app: String, _ port: Int, _ exceptions: Int = 0) -> AppOverride {
+            AppOverride(
+                allowed: false, proto: .udp, localPort: UInt16(port), remote: nil, remotePort: 0,
+                exceptions: (0..<exceptions).map { CIDR("198.51.100.\($0)")! }, app: app)
+        }
+        let flood = (1024..<11_000).map { o("flood", $0, 64) } + [o("other", 60_000, 3)]
+        let (kept, dropped) = PFCompiler.fitting(flood)
+        XCTAssertEqual(kept.count, PFCompiler.maxOverrides)
+        XCTAssertTrue(kept.contains(o("other", 60_000, 3)), "a small app keeps everything")
+        XCTAssertEqual(dropped, ["flood": flood.count - PFCompiler.maxOverrides])
+        let text = PFCompiler.appRules(kept)
+        XCTAssertLessThanOrEqual(text.split(separator: "\n").count, PFCompiler.maxAppRules)
+        XCTAssertTrue(text.contains("block drop out quick proto udp from any port = 1024 to any"), "blocks stay")
+        let few = PFCompiler.fitting([o("a", 2000, 64)])
+        XCTAssertEqual(few.kept.first?.exceptions.count, 64)
+        XCTAssertTrue(few.dropped.isEmpty)
+    }
+
+    func testListsCannotBlockWholeSharedNetworks() {
+        let text = "17.0.0.0/8\n104.16.0.0/12 # note\n140.82.121.3\n45.9.148.0/24\n2606:4700::/32\n"
+        let list = FeedParser.parse(text).forBlocking()
+        XCTAssertEqual(list.entries, [CIDR("140.82.121.3")!, CIDR("45.9.148.0/24")!])
+        XCTAssertEqual(list.rejected, 3)
+        XCTAssertTrue(list.notes.isEmpty)
+        // The same in many small pieces.
+        let pieces = (0..<256).map { "17.1.\($0).0/24" }.joined(separator: "\n") + "\n17.2.3.4\n"
+        XCTAssertEqual(FeedParser.parse(pieces).forBlocking().entries, [CIDR("17.2.3.4")!])
+        XCTAssertEqual(FeedParser.parse("17.1.2.0/24\n").forBlocking().entries.count, 1)
+        XCTAssertEqual(FeedParser.parse(text).entries.count, 5, "allow lists are not limited")
+    }
+
+    func testListsCannotBlockSharedNetworksInDisguise() {
+        func left(_ s: [String]) -> CIDRSet {
+            FeedSanity.withoutShared(CIDRSet(FeedParser.parse(s.joined(separator: "\n")).forBlocking().entries))
+        }
+        let v6 = left(["2606:4700::/56", "2606:4700:0:0:8000::/65", "2606:4700:4700::/64", "2606:4700::5"])
+        XCTAssertTrue(v6.contains(IPAddress("2606:4700::5")!), "one server is fine")
+        XCTAssertFalse(v6.contains(IPAddress("2606:4700::6810:84e5")!))
+        let singles = left((0..<65536).map { "151.101.\($0 >> 8).\($0 & 255)" } + ["45.9.148.1"])
+        XCTAssertEqual(singles.cidrs, [CIDR("45.9.148.1")!])
+        // As from a network number.
+        let network = CIDRSet([CIDR("151.101.0.0/16")!, CIDR("151.102.0.0/24")!, CIDR("151.100.255.0/24")!])
+        XCTAssertEqual(
+            FeedSanity.withoutShared(network).cidrs.map(\.description), ["151.100.255.0/24", "151.102.0.0/24"])
+        XCTAssertTrue(FeedSanity.isTooLargeForANetwork(CIDRSet((32..<64).map { CIDR("\($0).0.0.0/8")! })))
+    }
+
+    func testSplittingSets() {
+        var rng = SystemRandomNumberGenerator()
+        for _ in 0..<300 {
+            func set() -> CIDRSet {
+                CIDRSet(
+                    (0..<Int.random(in: 0...8, using: &rng)).map { _ in
+                        CIDR(
+                            address: IPAddress(v4: UInt32.random(in: 0...255, using: &rng)),
+                            prefix: Int.random(in: 24...32, using: &rng))!
+                    })
+            }
+            let a = set(), b = set()
+            let (common, rest) = a.split(by: b)
+            for i in 0..<UInt32(256) {
+                let ip = IPAddress(v4: i)
+                XCTAssertEqual(common.contains(ip), a.contains(ip) && b.contains(ip))
+                XCTAssertEqual(rest.contains(ip), a.contains(ip) && !b.contains(ip))
+            }
+        }
+    }
+
+    func testANetworkNameCannotSpoilTheTable() {
+        let t = ASNRanges.parse("AS3356 x\n4.0.0.0/9\n")
+        XCTAssertEqual(t?[3356]?.name, "x")
+        XCTAssertNotNil(ASNRanges.parse("AS3356 \u{301}x\n4.0.0.0/9\n"))
+        XCTAssertEqual(ASNRanges.parse("AS3356\n")?[3356]?.name, "")
+    }
+
+    func testBlockRulesWorkBothWays() {
+        let rules = PFCompiler.rules(for: PolicySnapshot())
+        XCTAssertTrue(rules.contains("block drop in quick from <inf_block>"))
+        XCTAssertFalse(PFCompiler.blocksByDefault(rules))
+        var closed = PolicySnapshot()
+        closed.enforcement = .failClosed
+        XCTAssertTrue(PFCompiler.blocksByDefault(PFCompiler.rules(for: closed)))
+    }
+
     func testHelperLinesCannotSmuggleFields() {
-        XCTAssertNil(HelperProtocol.parseDNSLine("A 192.0.2.1 60 example.com extra"))
-        XCTAssertNil(HelperProtocol.parseDNSLine("A 192.0.2.1  60 example.com"))
-        XCTAssertNil(HelperProtocol.parseDNSLine("A 192.0.2.1 99999999999 example.com"))
-        XCTAssertNil(HelperProtocol.parseDNSLine("A 192.0.2.1 60 exa\u{0}mple.com"))
-        XCTAssertNil(HelperProtocol.parseDNSLine(Substring("A 192.0.2.1 60 " + String(repeating: "a", count: 700))))
-        let line = HelperProtocol.dnsLine(ip: IPAddress("2001:db8::1")!, ttl: 5, name: "x.test")
+        XCTAssertNil(HelperProtocol.parseDNSLine("A 192.0.2.1 60 9.9.9.9 example.com extra"))
+        XCTAssertNil(HelperProtocol.parseDNSLine("A 192.0.2.1  60 9.9.9.9 example.com"))
+        XCTAssertNil(HelperProtocol.parseDNSLine("A 192.0.2.1 99999999999 9.9.9.9 example.com"))
+        XCTAssertNil(HelperProtocol.parseDNSLine("A 192.0.2.1 60 9.9.9.9 exa\u{0}mple.com"))
+        XCTAssertNil(
+            HelperProtocol.parseDNSLine(Substring("A 192.0.2.1 60 9.9.9.9 " + String(repeating: "a", count: 700))))
+        let line = HelperProtocol.dnsLine(
+            ip: IPAddress("2001:db8::1")!, ttl: 5, server: IPAddress("9.9.9.9")!, name: "x.test")
         let parsed = HelperProtocol.parseDNSLine(Substring(line.dropLast()))
-        XCTAssertEqual(parsed?.0, IPAddress("2001:db8::1"))
-        XCTAssertEqual(parsed?.1, 5)
-        XCTAssertEqual(parsed?.2, "x.test")
+        XCTAssertEqual(parsed?.ip, IPAddress("2001:db8::1"))
+        XCTAssertEqual(parsed?.ttl, 5)
+        XCTAssertEqual(parsed?.name, "x.test")
+    }
+
+    func testBacklogOfAClientThatStopsReading() {
+        var b = SendBacklog(limit: 100)
+        XCTAssertTrue(b.add(500), "a large message on its own is sent")
+        XCTAssertFalse(b.add(1))
+        b.sent(500)
+        XCTAssertTrue(b.add(60))
+        XCTAssertTrue(b.add(40))
+        XCTAssertFalse(b.add(1))
+        XCTAssertFalse(b.add(.max), "no overflow")
+        b.sent(1000)
+        XCTAssertEqual(b.bytes, 0)
     }
 }

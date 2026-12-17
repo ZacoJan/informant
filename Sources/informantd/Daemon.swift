@@ -13,7 +13,7 @@
 
         private(set) var config = Config()
         private let pf = PFController()
-        private var geo: MMDBReader?
+        private var geo: CountryTable?
         private let identity = ProcIdentity()
         private var monitor: FlowMonitor!
         private var dnsHelper: DNSHelperSupervisor!
@@ -59,6 +59,7 @@
             var countedOut: UInt64 = 0
         }
         private var flows: [String: Tracked] = [:]
+        private var maxFlows = 50_000
         /// What the live map shows.
         private var live = ActiveTraffic()
         private var recent = Ring<FlowEvent>(capacity: 4096)
@@ -92,8 +93,8 @@
         func start() {
             umask(0o077)
             config = loadConfig()
-            geo = try? MMDBReader(path: Paths.geoIP)
-            if geo == nil { os_log("GeoIP database unavailable", log: log, type: .error) }
+            geo = try? CountryTable(path: Paths.countries)
+            if geo == nil { os_log("country table unavailable", log: log, type: .error) }
             loadSavedNetworks()
             removeOldLists()
             loadLists()
@@ -135,11 +136,12 @@
                 monitor.backend)
         }
 
-        /// Clean shutdown. Fail-open removes all rules; fail-closed leaves them in place.
+        /// Clean shutdown. Fail-open removes all rules; fail-closed leaves them in place once confirmed.
         func shutdown() {
             dnsHelper?.stop()
             saveStatistics()
-            if config.settings.enforcement == .failOpen || config.panic {
+            // Fail-closed that nobody confirmed may have cut the connection.
+            if config.settings.enforcement == .failOpen || config.panic || !config.failClosedConfirmed {
                 pf.flush()
                 pf.releaseToken()
             } else {
@@ -248,6 +250,8 @@
 
                 case .clearStatistics:
                     stats = TrafficStats()
+                    live = ActiveTraffic()
+                    recent = Ring(capacity: recent.capacity)
                     let files = try? FileManager.default.contentsOfDirectory(atPath: Paths.statistics)
                     for f in files ?? [] { unlink(Paths.statistics + "/" + f) }
                 }
@@ -321,6 +325,7 @@
 
         private func apply(_ decision: PromptDecision, to p: PromptRequest) throws {
             let destKey = "\(p.app.pid)|\(p.hostname.map(Domain.registrable) ?? p.remote.description)"
+            try checkOpensNothingBlocked(decision, p)
             switch decision {
             case .allowOnce:
                 allowOnce[destKey] = Date().addingTimeInterval(3600)
@@ -369,6 +374,33 @@
             snoozed[p.coalescingKey] = Date().addingTimeInterval(60)
         }
 
+        /// An answer needs no administrator, so it must not open what a rule or list blocks: not
+        /// the server itself, and not others in a wide range around it.
+        private func checkOpensNothingBlocked(_ decision: PromptDecision, _ p: PromptRequest) throws {
+            let range: CIDR
+            switch decision {
+            case .block, .blockForApp: return
+            case .allowOnce: range = CIDR(host: p.remote.unmapped)
+            case .allowAlways(let scope):
+                if case .network(let c)? = p.target(for: scope) { range = c } else { fallthrough }
+            default: range = CIDR(host: p.remote.unmapped)
+            }
+            guard
+                policy.blocks(range)
+                    || config.rules.contains(where: {
+                        guard $0.action == .block, $0.isAppOnly, $0.appIdentity == p.app.identity,
+                            case .network(let c) = $0.target
+                        else { return false }
+                        return c.overlaps(range)
+                    })
+            else { return }
+            throw ValidationError(
+                range.isHost
+                    ? "A rule or list blocks \(p.remote). Change that in Informant's window first."
+                    : "A rule or list blocks part of \(range). Allow only the address or website, or add a rule in Informant's window."
+            )
+        }
+
         private func maybePrompt(_ e: FlowEvent) {
             guard config.settings.mode == .ask, !config.panic else { return }
             switch e.verdict.reason {
@@ -393,10 +425,19 @@
                     flaggedBy: v.flaggedBy.map { self.config.settings.listNames[$0] ?? $0 })
                 if let until = self.snoozed[req.coalescingKey], until > Date() { return }
                 guard !self.prompts.contains(where: { $0.coalescingKey == req.coalescingKey }) else { return }
-                if self.prompts.count >= 50 { self.prompts.removeFirst() }
+                if self.prompts.count >= 50 { self.dropPrompt() }
                 self.prompts.append(req)
                 self.server?.broadcast(.prompt(req))
             }
+        }
+
+        /// Drops the oldest prompt of the app that has the most, so that one app cannot push out
+        /// what others ask. Tells the app too, or it would keep the prompt.
+        private func dropPrompt() {
+            let counts = Dictionary(grouping: prompts, by: \.app.identity).mapValues(\.count)
+            let most = counts.values.max()
+            guard let i = prompts.firstIndex(where: { counts[$0.app.identity] == most }) else { return }
+            server?.broadcast(.promptResolved(prompts.remove(at: i).id))
         }
 
         // MARK: Flow events
@@ -414,7 +455,7 @@
                     // Not connected yet: look up the app now, while the process exists.
                     if flows[s.key] == nil {
                         let app = identity.info(pid: s.pid, fallbackName: s.processName).identity
-                        if s.proto == .udp, s.localPort != 0, unconnected.count < 10_000,
+                        if s.proto == .udp, s.localPort != 0, unconnected.count < 10_000 || policy.appRules[app] != nil,
                             unconnected[s.key]?.port != s.localPort
                         {
                             unconnected[s.key] = (app, s.localPort)
@@ -467,9 +508,10 @@
                 if s.state == .closed {
                     guard recentlyClosed.insert(closedKey) else { return }
                 }
-                if flows.count > 50_000 {
-                    for key in flows.keys { setOverride(key, nil) }
-                    flows.removeAll(keepingCapacity: true)
+                if flows.count > maxFlows {
+                    // Never the ones a rule acts on, or an app could lift its own block.
+                    flows = flows.filter { overrides[$0.key] != nil }
+                    maxFlows = max(50_000, flows.count * 2)
                 }
                 let app = identity.info(pid: s.pid, fallbackName: s.processName)
                 let hostname = dns.name(for: s.remote)
@@ -636,7 +678,9 @@
 
         /// Each answer can need pf, so those that arrive together share one
         /// pfctl call per table.
-        private func dnsRecords(_ records: [DNSRecord]) {
+        private func dnsRecords(_ all: [DNSRecord]) {
+            let records = all.filter { $0.server.map(network.trusts) ?? false }
+            guard !records.isEmpty else { return }
             for r in records { dns.insert(ip: r.ip, name: r.name) }
             learnListed(records)
             var block = [IPAddress](), allow = [IPAddress]()
@@ -768,8 +812,8 @@
             let missing = wanted.subtracting(countrySets.keys)
             countrySets = countrySets.filter { wanted.contains($0.key) }
             guard !missing.isEmpty, let geo = geo else { return }
-            let nets = geo.networks(forCountries: missing)
-            for code in missing { countrySets[code] = CIDRSet(nets[code] ?? []) }
+            let found = geo.addresses(of: missing)
+            for code in missing { countrySets[code] = found[code] ?? CIDRSet() }
         }
 
         private func networkChanged() {
@@ -903,18 +947,25 @@
 
         /// Puts together what each list blocks: its addresses and those of its networks.
         private func rebuildListSets() {
-            feedSets = lists.mapValues { list in
+            var partlyUsed = Set<String>()
+            feedSets = [:]
+            for (id, list) in lists {
                 let networks = list.asns.flatMap { networkRanges[$0]?.cidrs ?? [] }
-                return networks.isEmpty ? list.set : list.set.union(CIDRSet(networks))
+                let all = networks.isEmpty ? list.set : list.set.union(CIDRSet(networks))
+                feedSets[id] = list.use == .allow ? all : FeedSanity.withoutShared(all)
+                if feedSets[id] != all { partlyUsed.insert(id) }
             }
             networkSets = networkRanges.mapValues { CIDRSet($0.cidrs) }
             // However it got there, a list never blocks a large part of the internet.
             let tooMuch = "not used: it covers too much of the internet"
+            let shared = "partly used: addresses of providers that much of the internet runs on are left out"
             for (id, set) in feedSets {
                 if FeedSanity.coversTooMuch(set) {
                     feedSets[id] = nil
                     feedStatus[id]?.error = tooMuch
-                } else if feedStatus[id]?.error == tooMuch {
+                } else if partlyUsed.contains(id) {
+                    feedStatus[id]?.error = shared
+                } else if let e = feedStatus[id]?.error, e == tooMuch || e == shared {
                     feedStatus[id]?.error = nil
                 }
             }
@@ -991,11 +1042,16 @@
 
         private func matches(_ seen: [SeenAddress]) throws -> [String: [Int]] {
             guard seen.count <= SeenAddress.maxPerRequest else { throw ValidationError("too many addresses") }
+            // Names this long in total do not occur, and would hold up everything else.
+            guard seen.reduce(0, { $0 + ($1.host?.utf8.count ?? 0) }) <= 4 << 20 else {
+                throw ValidationError("names too long")
+            }
+            let names = seen.map { $0.host.map(DomainSet.Name.init) ?? DomainSet.Name("") }
             var out: [String: [Int]] = [:]
             for (id, set) in feedSets where config.settings.use(of: id) != .allow {
                 let domains = lists[id]?.domains ?? DomainSet()
                 let found = seen.indices.filter { i in
-                    set.contains(seen[i].ip.unmapped) || seen[i].host.map(domains.covers) == true
+                    set.contains(seen[i].ip.unmapped) || domains.covers(names[i])
                 }
                 if !found.isEmpty { out[id] = found }
             }
@@ -1119,6 +1175,10 @@
             case .failure(let e):
                 networksError = "could not look up networks: \(e)"
             case .success(let found):
+                if let (n, _) = found.first(where: { FeedSanity.isTooLargeForANetwork(CIDRSet($0.value.cidrs)) }) {
+                    networksError = "the routing table was refused: AS\(n) covers too much of the internet"
+                    break
+                }
                 do {
                     try FileSecurity.writeAtomically(Data(ASNRanges.text(found).utf8), to: Paths.networks)
                     networkRanges = found

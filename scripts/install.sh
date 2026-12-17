@@ -8,7 +8,7 @@
 # What it does (and nothing else):
 #   /Applications/Informant.app                       menu bar app (root-owned)
 #   /Library/PrivilegedHelperTools/informant{d,-dns,-feeds}
-#   /Library/Application Support/Informant/           GeoIP DB, config, pinned app cdhash, uninstaller
+#   /Library/Application Support/Informant/           country table, config, pinned app cdhash, uninstaller
 #   /Library/LaunchDaemons/com.informant.daemon.plist root daemon
 #   /Library/LaunchAgents/com.informant.app.plist     starts the app at login
 #   authorization right com.informant.daemon.modify   admin prompt for setting changes
@@ -34,14 +34,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Check, trust and install only files in here, which only root can change.
+TMP="$(mktemp -d /tmp/informant-install.XXXXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
 if [ -n "$ARCHIVE" ]; then
     [ -f "$ARCHIVE" ] || die "no such archive: $ARCHIVE"
-    # Check and unpack a copy that only root can change.
-    TMP="$(mktemp -d /tmp/informant-install.XXXXXXXX)"
-    trap 'rm -rf "$TMP"' EXIT
     COPY="$TMP/$(basename "$ARCHIVE")"
     cp "$ARCHIVE" "$COPY"
-    if [ -z "$SHA" ] && [ -f "$ARCHIVE.sha256" ]; then SHA="$(awk '{print $1; exit}' "$ARCHIVE.sha256")"; fi
+    if [ -z "$SHA" ] && [ -f "$ARCHIVE.sha256" ]; then
+        SHA="$(awk '{print $1; exit}' "$ARCHIVE.sha256")"
+        echo "note: using the checksum file next to the archive. It shows damage, not who made the archive." >&2
+    fi
     if [ -n "$SHA" ]; then
         actual="$(shasum -a 256 "$COPY" | awk '{print $1}')"
         [ "$actual" = "$SHA" ] || die "checksum mismatch: expected $SHA, got $actual"
@@ -51,13 +54,24 @@ if [ -n "$ARCHIVE" ]; then
     tar -C "$TMP" -xzf "$COPY"
     SRC="$(find "$TMP" -maxdepth 1 -type d -name 'informant-*' | head -1)"
     [ -n "$SRC" ] || die "archive layout not recognised"
+else
+    ditto "$SRC" "$TMP/source"
+    SRC="$TMP/source"
 fi
+chown -R root:wheel "$SRC"
+chmod -RN "$SRC" # access lists that could let others write
+chmod -R go-w "$SRC"
 
-for f in Informant.app bin/informantd bin/informant-dns bin/informant-feeds share/dbip-country-lite.mmdb \
+for f in Informant.app bin/informantd bin/informant-dns bin/informant-feeds share/countries.bin \
          share/com.informant.daemon.plist share/com.informant.app.plist share/authorization-right.plist; do
     [ -e "$SRC/$f" ] || die "missing $SRC/$f (run scripts/bundle.sh first, or use a release archive)"
 done
+xattr -dr com.apple.quarantine "$SRC/Informant.app" 2>/dev/null || true
 codesign --verify --strict "$SRC/Informant.app" || die "app signature invalid"
+# The exact app build allowed to control the daemon. Read it here: a program
+# running as any admin can swap what is in /Applications.
+CDHASH="$(codesign -dvvv "$SRC/Informant.app" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')"
+[[ "$CDHASH" =~ ^[0-9a-f]{40}$ ]] || die "could not read app cdhash"
 
 echo "Stopping any running Informant..."
 launchctl bootout system/com.informant.daemon 2>/dev/null || true
@@ -65,10 +79,7 @@ pkill -x Informant 2>/dev/null || true
 
 echo "Installing files..."
 rm -rf /Applications/Informant.app
-ditto "$SRC/Informant.app" /Applications/Informant.app
-xattr -dr com.apple.quarantine /Applications/Informant.app 2>/dev/null || true
-chown -R root:wheel /Applications/Informant.app
-chmod -R go-w /Applications/Informant.app
+mv "$SRC/Informant.app" /Applications/Informant.app
 
 install -d -o root -g wheel -m 755 /Library/PrivilegedHelperTools
 for b in informantd informant-dns informant-feeds; do
@@ -77,11 +88,9 @@ done
 
 SUPPORT="/Library/Application Support/Informant"
 install -d -o root -g wheel -m 755 "$SUPPORT"
-install -o root -g wheel -m 644 "$SRC/share/dbip-country-lite.mmdb" "$SUPPORT/dbip-country-lite.mmdb"
+install -o root -g wheel -m 644 "$SRC/share/countries.bin" "$SUPPORT/countries.bin"
+rm -f "$SUPPORT/dbip-country-lite.mmdb" # used by older versions
 
-# Pin the exact app build allowed to control the daemon.
-CDHASH="$(codesign -dvvv /Applications/Informant.app 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')"
-[[ "$CDHASH" =~ ^[0-9a-f]{40}$ ]] || die "could not read app cdhash"
 printf '{"cdhashes":["%s"]}\n' "$CDHASH" > "$SUPPORT/trusted-clients.json"
 chown root:wheel "$SUPPORT/trusted-clients.json"
 chmod 644 "$SUPPORT/trusted-clients.json"
@@ -95,11 +104,12 @@ install -o root -g wheel -m 644 "$SRC/share/com.informant.app.plist" /Library/La
 echo "Starting daemon..."
 launchctl bootstrap system /Library/LaunchDaemons/com.informant.daemon.plist
 
-# Do not claim success until the daemon answers the installed app.
+# Do not claim success until the daemon answers the installed app. Never run
+# anything from /Applications as root.
 STATUS=""
 deadline=$((SECONDS + 20))
 while [ "$SECONDS" -lt "$deadline" ]; do
-    STATUS="$(/Applications/Informant.app/Contents/MacOS/Informant --cli status 2>/dev/null </dev/null)" && break
+    STATUS="$(sudo -u nobody /Applications/Informant.app/Contents/MacOS/Informant --cli status 2>/dev/null </dev/null)" && break
     STATUS=""
     sleep 0.5
 done
@@ -113,7 +123,7 @@ fi
 USER_ID="$(stat -f %u /dev/console)"
 if [ "$USER_ID" != 0 ]; then
     launchctl bootstrap "gui/$USER_ID" /Library/LaunchAgents/com.informant.app.plist 2>/dev/null \
-        || launchctl asuser "$USER_ID" open /Applications/Informant.app || true
+        || launchctl asuser "$USER_ID" sudo -u "#$USER_ID" open /Applications/Informant.app || true
 fi
 
 cat <<EOF

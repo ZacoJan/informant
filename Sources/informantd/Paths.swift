@@ -11,7 +11,7 @@
         static let tables = support + "/tables"
         /// Hourly traffic totals, one file per day.
         static let statistics = support + "/statistics"
-        static let geoIP = support + "/dbip-country-lite.mmdb"
+        static let countries = support + "/countries.bin"
         /// Code hashes of the app builds allowed to connect (written by the installer).
         static let trustedClients = support + "/trusted-clients.json"
         static let pfToken = support + "/pf.token"

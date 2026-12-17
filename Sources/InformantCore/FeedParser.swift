@@ -364,6 +364,10 @@ public enum FeedParser {
         if ends.count == 2, let a = IPAddress(String(ends[0])), let b = IPAddress(String(ends[1])) {
             // Nothing that touches a reserved address can be used, so don't split it up first.
             guard !SpecialRanges.reserved.contains(a), !SpecialRanges.reserved.contains(b) else { return [] }
+            // Nor can a range wider than any list may name.
+            guard a.family == b.family, a.value <= b.value,
+                b.value &- a.value <= U128.lowMask(a.family == .v4 ? 24 : 112)
+            else { return [] }
             return CIDR.covering(a, b)
         }
         let parts = token.split(separator: ":", omittingEmptySubsequences: false)

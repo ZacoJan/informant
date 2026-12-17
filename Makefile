@@ -1,4 +1,4 @@
-.PHONY: build test bundle install uninstall clean worldmap places
+.PHONY: build test bundle install uninstall clean worldmap ip-tables
 
 build:
 	swift build -c release --arch arm64
@@ -20,15 +20,22 @@ clean:
 
 # Regenerate the map files from Natural Earth GeoJSON (public domain).
 NE = https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson
+# Not in /tmp, where other users could put files of the same name first.
+DATA = .build/data
 worldmap:
+	mkdir -p $(DATA)
 	for f in ne_110m_admin_0_countries ne_50m_admin_0_countries \
 		ne_10m_admin_1_states_provinces_lines ne_10m_admin_1_states_provinces; do \
-		curl -fsSL -o /tmp/$$f.geojson $(NE)/$$f.geojson || exit 1; done
-	python3 scripts/make-worldmap.py world /tmp/ne_110m_admin_0_countries.geojson /tmp/ne_50m_admin_0_countries.geojson Resources/world.bin
-	python3 scripts/make-worldmap.py world /tmp/ne_50m_admin_0_countries.geojson /tmp/ne_50m_admin_0_countries.geojson Resources/world-detail.bin
-	python3 scripts/make-worldmap.py states /tmp/ne_10m_admin_1_states_provinces_lines.geojson /tmp/ne_10m_admin_1_states_provinces.geojson Resources/states.bin
+		curl -fsSL -o $(DATA)/$$f.geojson $(NE)/$$f.geojson || exit 1; done
+	python3 scripts/make-worldmap.py world $(DATA)/ne_110m_admin_0_countries.geojson $(DATA)/ne_50m_admin_0_countries.geojson Resources/world.bin
+	python3 scripts/make-worldmap.py world $(DATA)/ne_50m_admin_0_countries.geojson $(DATA)/ne_50m_admin_0_countries.geojson Resources/world-detail.bin
+	python3 scripts/make-worldmap.py states $(DATA)/ne_10m_admin_1_states_provinces_lines.geojson $(DATA)/ne_10m_admin_1_states_provinces.geojson Resources/states.bin
 
-# Regenerate Resources/places.bin: make places MONTH=2026-12
-places:
-	curl -fsSL https://download.db-ip.com/free/dbip-city-lite-$(MONTH).mmdb.gz | gunzip > /tmp/dbip-city-lite.mmdb
-	python3 scripts/make-places.py /tmp/dbip-city-lite.mmdb Resources/places.bin
+# Regenerate the country and town tables: make ip-tables MONTH=2026-12
+ip-tables:
+	mkdir -p $(DATA)
+	for f in country city; do \
+		curl -fsSL -o $(DATA)/$$f.mmdb.gz https://download.db-ip.com/free/dbip-$$f-lite-$(MONTH).mmdb.gz || exit 1; \
+		gunzip -c $(DATA)/$$f.mmdb.gz > $(DATA)/$$f.mmdb || exit 1; done
+	python3 scripts/make-ip-tables.py countries $(DATA)/country.mmdb Resources/countries.bin
+	python3 scripts/make-ip-tables.py places $(DATA)/city.mmdb Resources/places.bin

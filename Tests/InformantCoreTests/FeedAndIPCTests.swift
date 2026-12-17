@@ -79,14 +79,17 @@ final class FeedAndIPCTests: XCTestCase {
     }
 
     func testHelperLineParsing() {
-        let line = HelperProtocol.dnsLine(ip: IPAddress("93.184.216.34")!, ttl: 300, name: "example.com")
+        let line = HelperProtocol.dnsLine(
+            ip: IPAddress("93.184.216.34")!, ttl: 300, server: IPAddress("9.9.9.9")!, name: "example.com")
         let parsed = HelperProtocol.parseDNSLine(Substring(line.dropLast()))
-        XCTAssertEqual(parsed?.0, IPAddress("93.184.216.34"))
-        XCTAssertEqual(parsed?.1, 300)
-        XCTAssertEqual(parsed?.2, "example.com")
+        XCTAssertEqual(parsed?.ip, IPAddress("93.184.216.34"))
+        XCTAssertEqual(parsed?.ttl, 300)
+        XCTAssertEqual(parsed?.name, "example.com")
+        XCTAssertEqual(parsed?.server, IPAddress("9.9.9.9"))
         for bad in [
-            "A 1.2.3.4 60 evil.com extra", "B 1.2.3.4 60 a.com", "A 1.2.3.4 -1 a.com",
-            "A 1.2.3.4 99999999999 a.com", "A notanip 60 a.com", "A 1.2.3.4 60 bad_label-.com", "",
+            "A 1.2.3.4 60 9.9.9.9 evil.com extra", "B 1.2.3.4 60 9.9.9.9 a.com", "A 1.2.3.4 -1 9.9.9.9 a.com",
+            "A 1.2.3.4 99999999999 9.9.9.9 a.com", "A notanip 60 9.9.9.9 a.com", "A 1.2.3.4 60 nope a.com",
+            "A 1.2.3.4 60 a.com", "A 1.2.3.4 60 9.9.9.9 bad_label-.com", "",
         ] {
             XCTAssertNil(HelperProtocol.parseDNSLine(Substring(bad)), bad)
         }

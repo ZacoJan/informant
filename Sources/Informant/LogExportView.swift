@@ -71,14 +71,17 @@
             _ history: HistoryStore, _ hours: Double, _ scope: HistoryStore.LogScope, _ format: LogFormat,
             to path: String
         ) throws -> Int {
-            // Readable by this user only, like the history, from the first byte on.
+            try history.exportLog(hours: hours, scope: scope, format: format, to: create(path))
+        }
+
+        /// A file that only this user can read, from the first byte on.
+        static func create(_ path: String) throws -> FileHandle {
             let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
             guard fd >= 0, fchmod(fd, 0o600) == 0 else {
                 if fd >= 0 { close(fd) }
                 throw ValidationError("That file could not be written.")
             }
-            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            return try history.exportLog(hours: hours, scope: scope, format: format, to: file)
+            return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         }
     }
 #endif

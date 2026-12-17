@@ -28,90 +28,141 @@ public enum DNSParser {
     }
 
     static let maxNameJumps = 32
-    static let maxRecords = 64
     static let maxChainLength = 16
 
-    public static func parse(_ msg: ArraySlice<UInt8>) -> Message? {
-        let m = Array(msg)
-        guard m.count >= 12, m.count <= 65535 else { return nil }
-        let id = UInt16(m[0]) << 8 | UInt16(m[1])
-        let flags = UInt16(m[2]) << 8 | UInt16(m[3])
-        let isResponse = flags & 0x8000 != 0
-        let opcode = (flags >> 11) & 0xf
-        let rcode = flags & 0x000f
-        let qd = Int(UInt16(m[4]) << 8 | UInt16(m[5]))
-        let an = Int(UInt16(m[6]) << 8 | UInt16(m[7]))
-        guard opcode == 0, qd == 1 else { return nil }
+    /// A name as bytes: each label with its length in front, in lower case. DNS allows any bytes
+    /// in a name, so names are compared like this, and text is made only of what is shown.
+    typealias Name = [UInt8]
 
-        guard let (qname, afterQ) = readName(m, 12), afterQ + 4 <= m.count,
-            let question = Domain.normalize(qname)
-        else { return nil }
-        let qtype = UInt16(m[afterQ]) << 8 | UInt16(m[afterQ + 1])
-        var message = Message(id: id, isResponse: isResponse, question: question, questionType: qtype, answers: [])
-        guard isResponse, rcode == 0, an > 0 else { return message }
-
-        // Keep only records on the CNAME chain from the question, like a
-        // resolver does. Unrelated extra records are ignored.
-        struct Record {
-            var owner: String
-            var type: UInt16
-            var ttl: UInt32
-            var rdata: Range<Int>
-        }
-        var records = [Record]()
-        var pos = afterQ + 4
-        for _ in 0..<min(an, maxRecords) {
-            guard let (ownerRaw, afterName) = readName(m, pos), afterName + 10 <= m.count else { break }
-            let type = UInt16(m[afterName]) << 8 | UInt16(m[afterName + 1])
-            let cls = UInt16(m[afterName + 2]) << 8 | UInt16(m[afterName + 3])
-            let ttl =
-                UInt32(m[afterName + 4]) << 24 | UInt32(m[afterName + 5]) << 16
-                | UInt32(m[afterName + 6]) << 8 | UInt32(m[afterName + 7])
-            let rdlen = Int(UInt16(m[afterName + 8]) << 8 | UInt16(m[afterName + 9]))
-            let rdata = afterName + 10
-            guard rdata + rdlen <= m.count else { break }
-            if cls == 1, let owner = Domain.normalize(ownerRaw) {
-                records.append(Record(owner: owner, type: type, ttl: ttl, rdata: rdata..<rdata + rdlen))
-            }
-            pos = rdata + rdlen
-        }
-
-        var chain: Set<String> = [question]
-        for _ in 0..<maxChainLength {
-            var grew = false
-            for r in records where r.type == 5 && chain.contains(r.owner) {
-                if let (target, _) = readName(m, r.rdata.lowerBound), let t = Domain.normalize(target),
-                    chain.insert(t).inserted
-                {
-                    grew = true
-                }
-            }
-            if !grew { break }
-        }
-        for r in records where chain.contains(r.owner) {
-            if r.type == 1, r.rdata.count == 4, let ip = IPAddress(bytes: m[r.rdata]) {
-                message.answers.append(Answer(name: question, address: ip, ttl: r.ttl))
-            } else if r.type == 28, r.rdata.count == 16, let ip = IPAddress(bytes: m[r.rdata]) {
-                message.answers.append(Answer(name: question, address: ip, ttl: r.ttl))
-            }
-        }
-        return message
+    /// The start of a message, which is all that is read before it is known to be wanted.
+    struct Head {
+        var id: UInt16
+        var isResponse: Bool
+        var question: Name
+        var questionType: UInt16
+        fileprivate var bytes: [UInt8]
+        fileprivate var records: Int
+        fileprivate var firstRecord: Int
     }
 
-    /// Reads a possibly compressed name. Returns the name and the offset after it.
-    static func readName(_ m: [UInt8], _ start: Int) -> (String, Int)? {
-        var labels = [String]()
+    static func head(_ msg: ArraySlice<UInt8>) -> Head? {
+        guard msg.count >= 12, msg.count <= 65535 else { return nil }
+        let m = Array(msg)
+        let flags = u16(m, 2)
+        let opcode = (flags >> 11) & 0xf
+        guard opcode == 0, u16(m, 4) == 1, let (question, end) = readName(m, 12), end + 4 <= m.count,
+            !question.isEmpty
+        else { return nil }
+        return Head(
+            id: u16(m, 0), isResponse: flags & 0x8000 != 0, question: question, questionType: u16(m, end), bytes: m,
+            records: flags & 0x000f == 0 ? Int(u16(m, 6)) : 0, firstRecord: end + 4)
+    }
+
+    public static func parse(_ msg: ArraySlice<UInt8>) -> Message? {
+        guard let h = head(msg), let question = hostname(h.question) else { return nil }
+        return Message(
+            id: h.id, isResponse: h.isResponse, question: question, questionType: h.questionType, answers: answers(h))
+    }
+
+    /// Follows the CNAME chain from the question, like a resolver does. Unrelated extra records
+    /// are ignored.
+    static func answers(_ h: Head) -> [Answer] {
+        guard h.isResponse, h.records > 0, let question = hostname(h.question) else { return [] }
+        struct Record {
+            var owner: Name
+            var type: UInt16
+            var ttl: UInt32
+            var data: Range<Int>
+        }
+        let m = h.bytes
+        var records = [Record]()
+        var aliases: [Name: [Name]] = [:]
+        var pos = h.firstRecord
+        for _ in 0..<h.records {
+            guard let (owner, end) = readName(m, pos), end + 10 <= m.count else { break }
+            let type = u16(m, end)
+            let data = end + 10
+            let next = data + Int(u16(m, end + 8))
+            guard next <= m.count else { break }
+            if u16(m, end + 2) == 1 {
+                let ttl = UInt32(u16(m, end + 4)) << 16 | UInt32(u16(m, end + 6))
+                if type == 5 {
+                    if let (target, _) = readName(m, data) { aliases[owner, default: []].append(target) }
+                } else if [1, 28, 65].contains(type) {
+                    records.append(Record(owner: owner, type: type, ttl: ttl, data: data..<next))
+                }
+            }
+            pos = next
+        }
+
+        var chain: Set<Name> = [h.question]
+        var newest = [h.question]
+        for _ in 0..<maxChainLength where !newest.isEmpty {
+            newest = newest.flatMap { aliases[$0] ?? [] }.filter { chain.insert($0).inserted }
+        }
+        var out = [Answer]()
+        func add(_ address: Range<Int>, _ ttl: UInt32) {
+            if let ip = IPAddress(bytes: m[address]) { out.append(Answer(name: question, address: ip, ttl: ttl)) }
+        }
+        for r in records where chain.contains(r.owner) {
+            switch r.type {
+            case 1 where r.data.count == 4, 28 where r.data.count == 16: add(r.data, r.ttl)
+            case 65: for hint in addressHints(m, r.data) { add(hint, r.ttl) }
+            default: break
+            }
+        }
+        return out
+    }
+
+    /// Where the addresses in an HTTPS record (RFC 9460) are. Browsers may connect to them
+    /// without asking for the address itself.
+    private static func addressHints(_ m: [UInt8], _ data: Range<Int>) -> [Range<Int>] {
+        guard data.count > 2, let (_, end) = readName(m, data.lowerBound + 2) else { return [] }
+        var out = [Range<Int>]()
+        var pos = end
+        while pos + 4 <= data.upperBound {
+            let key = u16(m, pos)
+            let value = pos + 4
+            let next = value + Int(u16(m, pos + 2))
+            guard next <= data.upperBound else { break }
+            if let size = key == 4 ? 4 : key == 6 ? 16 : nil, (next - value) % size == 0 {
+                out += stride(from: value, to: next, by: size).map { $0..<$0 + size }
+            }
+            pos = next
+        }
+        return out
+    }
+
+    private static func u16(_ m: [UInt8], _ i: Int) -> UInt16 { UInt16(m[i]) << 8 | UInt16(m[i + 1]) }
+
+    /// The name as text. If some label is not valid in a hostname, the part after it: whoever
+    /// runs a domain can put anything in front of it, and must not escape a rule that way.
+    static func hostname(_ name: Name) -> String? {
+        var labels = [ArraySlice<UInt8>]()
+        var i = 0
+        while i < name.count {
+            labels.append(name[(i + 1)...(i + Int(name[i]))])
+            i += 1 + Int(name[i])
+        }
+        for start in labels.indices {
+            // A dot inside a label would make one label look like several.
+            guard !labels[start...].contains(where: { $0.contains(0x2e) }) else { continue }
+            let text = labels[start...].map { String(decoding: $0, as: UTF8.self) }.joined(separator: ".")
+            if let host = Domain.normalize(text) { return start > 0 && labels.count - start < 2 ? nil : host }
+        }
+        return nil
+    }
+
+    /// Reads a possibly compressed name. Returns it and the offset after it.
+    static func readName(_ m: [UInt8], _ start: Int) -> (Name, Int)? {
+        var out = Name()
         var pos = start
         var end: Int? = nil
         var jumps = 0
-        var total = 0
         while true {
             guard pos >= 0, pos < m.count else { return nil }
             let len = Int(m[pos])
-            if len == 0 {
-                if end == nil { end = pos + 1 }
-                break
-            }
+            if len == 0 { return (out, end ?? pos + 1) }
             switch len & 0xc0 {
             case 0xc0:
                 guard pos + 1 < m.count else { return nil }
@@ -122,20 +173,14 @@ public enum DNSParser {
                 guard jumps <= maxNameJumps, target < pos else { return nil }
                 pos = target
             case 0x00:
-                guard pos + 1 + len <= m.count else { return nil }
-                total += len + 1
-                guard total <= 255 else { return nil }
-                let bytes = m[(pos + 1)...(pos + len)]
-                // A dot inside a label would make one label look like several.
-                guard !bytes.contains(0x2e), let label = String(bytes: bytes, encoding: .ascii) else { return nil }
-                labels.append(label)
+                guard pos + 1 + len <= m.count, out.count + len + 1 <= 255 else { return nil }
+                out.append(UInt8(len))
+                for c in m[(pos + 1)...(pos + len)] { out.append((0x41...0x5a).contains(c) ? c + 32 : c) }
                 pos += 1 + len
             default:
                 return nil
             }
         }
-        guard let e = end else { return nil }
-        return (labels.joined(separator: "."), e)
     }
 }
 
@@ -237,7 +282,7 @@ public struct DNSQueryTracker {
         var clientPort: UInt16
         var server: IPAddress
         var id: UInt16
-        var question: String
+        var question: DNSParser.Name
     }
 
     public let capacity: Int
@@ -257,7 +302,8 @@ public struct DNSQueryTracker {
     /// Processes one captured datagram. Returns the trusted answers if it is
     /// a response to an outstanding query.
     public mutating func process(_ d: UDPDatagram, now: Date = Date()) -> [DNSParser.Answer] {
-        guard let m = DNSParser.parse(d.payload) else { return [] }
+        // Anyone can send packets here, so do little work for those that are not wanted.
+        guard d.destinationPort == 53 || d.sourcePort == 53, let m = DNSParser.head(d.payload) else { return [] }
         if !m.isResponse {
             guard d.destinationPort == 53 else { return [] }
             insert(
@@ -269,7 +315,7 @@ public struct DNSQueryTracker {
         let key = Key(
             client: d.destination, clientPort: d.destinationPort, server: d.source, id: m.id, question: m.question)
         guard let sent = pending.removeValue(forKey: key), now.timeIntervalSince(sent) <= timeout else { return [] }
-        return m.answers
+        return DNSParser.answers(m)
     }
 
     private mutating func insert(_ key: Key, now: Date) {

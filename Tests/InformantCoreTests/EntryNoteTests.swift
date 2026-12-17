@@ -85,6 +85,9 @@ final class EntryNoteTests: XCTestCase {
         XCTAssertEqual(many.count, 6, "five, and one that says there are more")
         XCTAssertTrue(many[5].title.hasPrefix("More"))
         XCTAssertEqual(a.check([flow("late", bad)], lists: names, now: t.addingTimeInterval(700)).count, 1)
+        XCTAssertEqual(
+            a.check([flow("app49", bad)], lists: names, now: t.addingTimeInterval(700)).count, 1,
+            "one that was crowded out is still reported")
     }
 
     func testReleases() throws {

@@ -15,7 +15,7 @@ final class WorldMapTests: XCTestCase {
 
     func testRejectsGarbage() {
         XCTAssertThrowsError(try WorldMap(data: Data("nope".utf8)))
-        XCTAssertThrowsError(try WorldMap(data: Data("INFWMAP1\u{5}\u{0}AB".utf8)))
+        XCTAssertThrowsError(try WorldMap(data: Data("INFWMAP2\u{5}\u{0}AB".utf8)))
     }
 
     func testProjectionBounds() {

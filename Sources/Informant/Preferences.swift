@@ -60,7 +60,7 @@
             guard let s = store else { return }
             // Setting a property here does not run its didSet.
             if let t = s.string(forKey: "theme").flatMap({ AppTheme(rawValue: $0) }) { theme = t }
-            if let d = s.data(forKey: "mapColors"), let c = try? JSONDecoder().decode(MapColors.self, from: d) {
+            if let d = s.data(forKey: "mapColors"), let c = try? IPC.decodeUntrusted(MapColors.self, from: d) {
                 mapColors = c
                 if !s.bool(forKey: "newMapColors") { mapColors.updateOldDefaults() }
             }

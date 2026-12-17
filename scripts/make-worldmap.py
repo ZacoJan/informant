@@ -11,19 +11,22 @@ second, so small countries (SG, HK, MT, ...) still get a name and a position. Us
 states: the borders and names of states and provinces, shown when zoomed in.
 
 Format (little endian):
-  magic  "INFWMAP1"
+  magic  "INFWMAP2"
   u16    country count
   per country:
     2 bytes ISO 3166-1 alpha-2 (ASCII)
     f32    label longitude, f32 label latitude
     u8     name length, name bytes (UTF-8)
     u16    polygon ring count
-    per ring: u16 point count, then i16 lon*100, i16 lat*100 per point
+    per ring: points
 
-  magic  "INFSTAT1"
+  magic  "INFSTAT2"
   u32    line count, u32 name count
-  per line: u16 point count, then i16 lon*100, i16 lat*100 per point
+  per line: points
   per name: 2 bytes country, i16 lon*100, i16 lat*100, u8 length + UTF-8
+
+  points: u16 count, then lon*100 and lat*100 per point. Each is the step from
+  the point before as a varint, with 0, -1, 1, -2, 2 ... as 0, 1, 2, 3, 4 ...
 """
 import json
 import struct
@@ -72,8 +75,17 @@ def simplify(points, tolerance):
 
 
 def packed(points):
-    return struct.pack("<H", len(points)) + b"".join(
-        struct.pack("<hh", round(p[0] * 100), round(p[1] * 100)) for p in points)
+    out, before = bytearray(struct.pack("<H", len(points))), (0, 0)
+    for p in points:
+        at = round(p[0] * 100), round(p[1] * 100)
+        for now, old in zip(at, before):
+            n = 2 * (now - old) if now >= old else 2 * (old - now) - 1
+            while n > 127:
+                out.append(n & 127 | 128)
+                n >>= 7
+            out.append(n)
+        before = at
+    return bytes(out)
 
 
 def states(lines_path, names_path, out_path):
@@ -91,7 +103,7 @@ def states(lines_path, names_path, out_path):
             raw = name.encode()[:255]
             names.append(code.encode() + struct.pack(
                 "<hhB", round(p["longitude"] * 100), round(p["latitude"] * 100), len(raw)) + raw)
-    out = b"INFSTAT1" + struct.pack("<II", len(lines), len(names)) + b"".join(lines + names)
+    out = b"INFSTAT2" + struct.pack("<II", len(lines), len(names)) + b"".join(lines + names)
     open(out_path, "wb").write(out)
     print(f"{len(lines)} lines, {len(names)} names, {len(out)} bytes -> {out_path}")
 
@@ -127,7 +139,7 @@ def main():
         })
         entry["rings"].extend(rings(f["geometry"]))
 
-    out = bytearray(b"INFWMAP1")
+    out = bytearray(b"INFWMAP2")
     out += struct.pack("<H", len(countries))
     for code in sorted(countries):
         c = countries[code]

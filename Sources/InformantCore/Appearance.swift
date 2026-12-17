@@ -90,7 +90,7 @@ public struct MapColors: Hashable, Codable, Sendable {
     public var inbound = MapColors.defaultInbound
     public var outbound = MapColors.defaultOutbound
     public var countries: [String: CountryColors] = [
-        "AU": CountryColors(to: HexColor(hex: "#257de0")!),
+        "GB": CountryColors(to: HexColor(hex: "#257de0")!),
         "US": CountryColors(to: HexColor(hex: "#dc3a34")!),
         "CN": CountryColors(to: HexColor(hex: "#ee8412")!),
     ]

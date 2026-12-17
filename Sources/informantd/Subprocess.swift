@@ -34,6 +34,7 @@
                         var off = 0
                         while off < raw.count {
                             let n = write(inFD, raw.baseAddress! + off, raw.count - off)
+                            if n < 0 && errno == EINTR { continue }
                             if n <= 0 { break }
                             off += n
                         }
@@ -59,11 +60,22 @@
                 if out.count + n <= maxOutput { out.append(contentsOf: buf[0..<n]) } else { truncated = true }
             }
             close(outFD)
+            // It may close its output and go on running, so never hold the lock
+            // while waiting: the timeout needs it.
             var status: Int32 = 0
-            child.lock.lock()
-            while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-            child.reaped = true
-            child.lock.unlock()
+            var pause: UInt32 = 500
+            while true {
+                child.lock.lock()
+                let r = waitpid(pid, &status, WNOHANG)
+                let gone = r == pid || (r < 0 && errno != EINTR)
+                if gone { child.reaped = true }
+                // Without an exit status, count it as failed.
+                if r < 0 { status = SIGKILL }
+                child.lock.unlock()
+                if gone { break }
+                usleep(pause)
+                pause = min(pause * 2, 50_000)
+            }
             let code: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1
             return Result(status: code, output: out, truncated: truncated)
         }

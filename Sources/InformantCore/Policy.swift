@@ -104,6 +104,13 @@ public struct PolicySnapshot: Sendable {
         }
     }
 
+    /// Whether a block rule, country, network or list covers any of these addresses.
+    public func blocks(_ c: CIDR) -> Bool {
+        blockRules.contains { $0.set.overlaps(c) } || countries.contains { $0.set.overlaps(c) }
+            || networks.contains { $0.set.overlaps(c) } || feeds.contains { $0.set.overlaps(c) }
+            || feedNames.contains { $0.set.overlaps(c) }
+    }
+
     /// Contents of each pf table, as the fewest prefixes.
     public func tables() -> [String: [CIDR]] { tables(limit: .max).tables }
 
@@ -276,6 +283,8 @@ public enum PFCompiler {
         public static let all = [
             essential, allow, block, allowLists, allowListNames, country, networks, feeds, feedNames,
         ]
+        /// The ones that can be very long.
+        public static let long = [allowLists, country, networks, feeds]
     }
 
     public static func isValidInterfaceName(_ s: String) -> Bool {
@@ -317,6 +326,7 @@ public enum PFCompiler {
             "pass out quick to <\(Table.allow)> no state",
             "pass in quick from <\(Table.allow)> no state",
             "block drop out quick to <\(Table.block)>",
+            "block drop in quick from <\(Table.block)>",
             "pass out quick to <\(Table.allowLists)> no state",
             "pass in quick from <\(Table.allowLists)> no state",
             "pass out quick to <\(Table.allowListNames)> no state",
@@ -341,10 +351,15 @@ public enum PFCompiler {
                 out.append("pass out quick on \(i) all no state")
             }
             out.append("pass out quick inet proto icmp all no state")
-            out.append("block drop out quick all")
+            out.append(blockAll)
         }
         return out.joined(separator: "\n") + "\n"
     }
+
+    private static let blockAll = "block drop out quick all"
+
+    /// Whether these rules are for fail-closed.
+    public static func blocksByDefault(_ rules: String) -> Bool { rules.contains("\n" + blockAll + "\n") }
 
     /// One address or prefix per line, as pfctl reads it.
     public static func tableFile(_ cidrs: [CIDR]) -> String {

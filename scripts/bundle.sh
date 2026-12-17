@@ -24,7 +24,7 @@ cp "$BUILD/Informant" "$STAGE/Informant.app/Contents/MacOS/Informant"
 cp Resources/Info.plist "$STAGE/Informant.app/Contents/Info.plist"
 cp Resources/{world,world-detail,states,places}.bin Resources/AppIcon.icns "$STAGE/Informant.app/Contents/Resources/"
 for b in informantd informant-dns informant-feeds; do cp "$BUILD/$b" "$STAGE/bin/$b"; done
-cp Resources/dbip-country-lite.mmdb Resources/com.informant.daemon.plist Resources/authorization-right.plist \
+cp Resources/countries.bin Resources/com.informant.daemon.plist Resources/authorization-right.plist \
    Resources/com.informant.app.plist "$STAGE/share/"
 cp scripts/install.sh scripts/uninstall.sh LICENSE THIRD_PARTY_NOTICES.md "$STAGE/"
 

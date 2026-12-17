@@ -9,27 +9,22 @@
     /// Accepts connections only from the app build pinned by the installer.
     /// Without a Developer ID there is no Team ID, so the code hash identifies it.
     final class PeerValidator {
-        private var requirementText: String?
-
-        init() { reload() }
-
-        func reload() {
+        /// Read again for each client, since an update changes the file.
+        private func requirement() -> String? {
             guard FileSecurity.isRootOwned(Paths.trustedClients),
                 let data = FileManager.default.contents(atPath: Paths.trustedClients),
                 let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let hashes = obj["cdhashes"] as? [String]
             else {
-                requirementText = nil
                 os_log("no trusted client cdhash pinned; refusing all clients", log: log, type: .error)
-                return
+                return nil
             }
             let valid = hashes.filter { $0.count == 40 && $0.allSatisfy(\.isHexDigit) }.prefix(8)
-            requirementText =
-                valid.isEmpty ? nil : valid.map { "cdhash H\"\($0.lowercased())\"" }.joined(separator: " or ")
+            return valid.isEmpty ? nil : valid.map { "cdhash H\"\($0.lowercased())\"" }.joined(separator: " or ")
         }
 
         func validate(_ conn: NSXPCConnection) -> Bool {
-            guard let reqText = requirementText else { return false }
+            guard let reqText = requirement() else { return false }
             var req: SecRequirement?
             guard SecRequirementCreateWithString(reqText as CFString, [], &req) == errSecSuccess, let req = req else {
                 return false
@@ -95,7 +90,14 @@
         private let listener = NSXPCListener(machServiceName: IPC.machServiceName)
         private let validator = PeerValidator()
         private weak var daemon: Daemon?
-        private var clients: [ObjectIdentifier: NSXPCConnection] = [:]
+        /// One app's connection. `backlog` is only used while holding `lock`.
+        private final class Client: @unchecked Sendable {
+            let conn: NSXPCConnection
+            var backlog = SendBacklog(limit: 32 << 20)
+            init(_ conn: NSXPCConnection) { self.conn = conn }
+        }
+        private var clients: [UInt64: Client] = [:]
+        private var nextID: UInt64 = 0
         private let lock = NSLock()
 
         init(daemon: Daemon) {
@@ -107,30 +109,34 @@
         func start() { listener.resume() }
 
         func listener(_ listener: NSXPCListener, shouldAcceptNewConnection conn: NSXPCConnection) -> Bool {
-            validator.reload()
             guard validator.validate(conn) else {
                 os_log("rejected XPC client pid %d", log: log, type: .error, conn.processIdentifier)
                 return false
             }
-            lock.lock()
-            let tooMany = clients.count >= 8
-            lock.unlock()
-            if tooMany { return false }
-
             conn.exportedInterface = NSXPCInterface(with: DaemonXPCProtocol.self)
             // Root could edit the config file directly, so it needs no prompt.
             conn.exportedObject = RequestHandler(daemon: daemon, callerIsRoot: conn.effectiveUserIdentifier == 0)
             conn.remoteObjectInterface = NSXPCInterface(with: ClientXPCProtocol.self)
-            let id = ObjectIdentifier(conn)
+
+            lock.lock()
+            // Per user too, so that nobody can keep the others' apps out.
+            let user = conn.effectiveUserIdentifier
+            guard clients.count < 32, clients.values.filter({ $0.conn.effectiveUserIdentifier == user }).count < 8
+            else {
+                lock.unlock()
+                return false
+            }
+            // Never used twice, so a late handler cannot remove a newer client.
+            nextID += 1
+            let id = nextID
+            clients[id] = Client(conn)
+            lock.unlock()
             conn.invalidationHandler = { [weak self] in
                 self?.lock.lock()
                 self?.clients[id] = nil
                 self?.lock.unlock()
             }
             conn.interruptionHandler = conn.invalidationHandler
-            lock.lock()
-            clients[id] = conn
-            lock.unlock()
             conn.resume()
             return true
         }
@@ -138,10 +144,22 @@
         func broadcast(_ event: DaemonEvent) {
             guard let data = try? IPC.encode(event) else { return }
             lock.lock()
-            let conns = Array(clients.values)
+            let all = Array(clients.values)
+            let ready = all.filter { $0.backlog.add(data.count) }
             lock.unlock()
-            for c in conns {
-                (c.remoteObjectProxyWithErrorHandler { _ in } as? ClientXPCProtocol)?.event(data)
+            for c in ready {
+                (c.conn.remoteObjectProxyWithErrorHandler { _ in } as? ClientXPCProtocol)?.event(data)
+                c.conn.scheduleSendBarrierBlock { [lock] in
+                    lock.lock()
+                    c.backlog.sent(data.count)
+                    lock.unlock()
+                }
+            }
+            // An app that stopped reading would make the daemon keep everything for
+            // it. Once it runs again, it connects anew and gets the current state.
+            for c in all where !ready.contains(where: { $0 === c }) {
+                os_log("a client does not read its messages; disconnecting it", log: log, type: .error)
+                c.conn.invalidate()
             }
         }
 

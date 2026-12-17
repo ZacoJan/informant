@@ -34,11 +34,22 @@ public enum Domain {
     /// Best guess at the registrable domain ("www.bbc.co.uk" gives "bbc.co.uk").
     /// A simple rule, not a full public suffix list.
     public static func registrable(_ host: String) -> String {
-        let labels = host.split(separator: ".")
-        guard labels.count > 2 else { return host }
-        let lastTwo = labels.suffix(2).joined(separator: ".")
-        let take = multiPartSuffixes.contains(lastTwo) ? 3 : 2
-        return labels.suffix(take).joined(separator: ".")
+        let names = parents(host)
+        guard names.count > 2 else { return host }
+        // One customer of a hosting service is not all of them.
+        if let i = names.firstIndex(where: { isSuffix($0) || isHosting($0) }) { return String(names[max(0, i - 1)]) }
+        return String(names[names.count - 2])
+    }
+
+    private static let suffixKinds: Set<Substring> = [
+        "com", "co", "net", "org", "gov", "gob", "gouv", "go", "edu", "ac", "or", "ne", "mil", "nhs",
+    ]
+
+    /// Whether anyone can have a name right below this one: "co.uk", "com.vn".
+    private static func isSuffix(_ d: Substring) -> Bool {
+        let labels = d.split(separator: ".")
+        return labels.count == 2 && labels[1].utf8.count == 2 && suffixKinds.contains(labels[0])
+            || multiPartSuffixes.contains(String(d))
     }
 }
 
@@ -55,7 +66,7 @@ extension Domain {
         guard labels.count >= 2, let top = labels.last, !localNames.contains(String(top)) else { return false }
         guard top.hasPrefix("xn--") || (top.utf8.count >= 2 && top.utf8.allSatisfy { (0x61...0x7a).contains($0) })
         else { return false }
-        return !multiPartSuffixes.contains(d)
+        return !isSuffix(d[...])
     }
 
     /// The domain and each domain above it: a.b.com, b.com, com.
@@ -92,12 +103,18 @@ extension Domain {
     ]
     private static let hostingAndAbove = Set(hosting.flatMap { parents($0).map(String.init) })
 
+    private static func isHosting(_ d: Substring) -> Bool {
+        if hosting.contains(String(d)) { return true }
+        // Every S3 bucket of a region: s3.eu-west-1.amazonaws.com. A bucket's name comes before that.
+        guard d.hasPrefix("s3"), d.hasSuffix(".amazonaws.com") else { return false }
+        return !d.split(separator: ".").dropFirst().contains { $0.hasPrefix("s3") }
+    }
+
     /// Too many unrelated sites and apps depend on this name for a list to
     /// block it. The user still can, with a rule.
     public static func isShared(_ d: String) -> Bool {
         if hostingAndAbove.contains(d) { return true }
-        // Every S3 bucket of a region: s3.eu-west-1.amazonaws.com.
-        if d.hasPrefix("s3"), d.hasSuffix(".amazonaws.com") { return true }
+        if isHosting(d[...]) { return true }
         return parents(d).contains { platforms.contains(String($0)) }
     }
 }
@@ -114,9 +131,18 @@ public struct DomainSet: Sendable {
 
     public var isEmpty: Bool { hashes.isEmpty }
 
-    /// Whether the host or a domain above it is in the set. Longer names than
-    /// DNS allows would take very long to check.
-    public func covers(_ host: String) -> Bool {
-        !hashes.isEmpty && host.utf8.count <= 253 && Domain.parents(host).contains { hashes.contains($0.hashValue) }
+    /// A host prepared for looking it up in many sets.
+    public struct Name: Sendable {
+        fileprivate let hashes: [Int]
+
+        /// Longer names than DNS allows would take very long to check.
+        public init(_ host: String) {
+            hashes = host.isEmpty || host.utf8.count > 253 ? [] : Domain.parents(host).map(\.hashValue)
+        }
     }
+
+    /// Whether the host or a domain above it is in the set.
+    public func covers(_ host: String) -> Bool { !hashes.isEmpty && covers(Name(host)) }
+
+    public func covers(_ name: Name) -> Bool { !hashes.isEmpty && name.hashes.contains(where: hashes.contains) }
 }

@@ -31,6 +31,8 @@ public enum ASN {
     /// block them, only the user by hand.
     public static let shared: [UInt32: String] = [
         714: "Apple", 6185: "Apple", 15169: "Google", 396982: "Google Cloud", 8075: "Microsoft",
+        19527: "Google", 36040: "Google", 43515: "Google", 8068: "Microsoft", 8069: "Microsoft", 8074: "Microsoft",
+        12076: "Microsoft", 63293: "Meta",
         16509: "Amazon", 14618: "Amazon", 13335: "Cloudflare", 209242: "Cloudflare", 54113: "Fastly",
         20940: "Akamai", 16625: "Akamai", 32934: "Meta", 36459: "GitHub", 2906: "Netflix",
     ]
@@ -53,6 +55,9 @@ public struct ASNTableScanner {
     private var networks: [UInt32: ASNetwork]
     private var partial: [UInt8] = []
     public private(set) var rows = 0
+    private var ranges = 0
+    /// Far more than any network has. A crafted table could need all memory.
+    static let maxRanges = 400_000
 
     /// Longer than any real line.
     static let maxLine = 1024
@@ -110,7 +115,10 @@ public struct ASNTableScanner {
         guard let number = UInt32(exactly: n), networks[number] != nil else { return }
         let f = String(decoding: l, as: UTF8.self).split(separator: "\t", omittingEmptySubsequences: false)
         guard f.count >= 5, let a = IPAddress(String(f[0])), let b = IPAddress(String(f[1])) else { return }
-        networks[number]!.cidrs += CIDR.covering(a, b)
+        guard ranges < ASNTableScanner.maxRanges else { return }
+        let new = CIDR.covering(a, b)
+        ranges += new.count
+        networks[number]!.cidrs += new
         if networks[number]!.name.isEmpty { networks[number]!.name = ASNRanges.cleanName(f[4]) }
     }
 }
@@ -146,12 +154,14 @@ public enum ASNRanges {
         var total = 0
         for line in text.split(separator: "\n") where !line.hasPrefix("#") {
             if line.hasPrefix("AS") {
-                let parts = line.split(separator: " ", maxSplits: 1)
-                guard let n = ASN.parsePrefixed(parts[0]), wanted?.contains(n) ?? true, out[n] == nil, n != current
+                // By byte: an accent after the space would make both one character.
+                let space = line.utf8.firstIndex(of: 0x20)
+                guard let n = ASN.parsePrefixed(line[..<(space ?? line.endIndex)]), wanted?.contains(n) ?? true,
+                    out[n] == nil, n != current
                 else { return nil }
                 if let c = current { out[c] = net }
                 current = n
-                net = ASNetwork(name: parts.count > 1 ? cleanName(parts[1]) : "", cidrs: [])
+                net = ASNetwork(name: space.map { cleanName(line[line.utf8.index(after: $0)...]) } ?? "", cidrs: [])
             } else {
                 guard current != nil, let c = CIDR(String(line)), FeedParser.isUsable(c) else { return nil }
                 total += 1

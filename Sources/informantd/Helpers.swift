@@ -79,7 +79,7 @@
                 let line = lineBuffer[lineBuffer.startIndex..<nl]
                 lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
                 if let s = String(data: line, encoding: .utf8), let rec = HelperProtocol.parseDNSLine(Substring(s)) {
-                    records.append(DNSRecord(ip: rec.0.unmapped, ttl: rec.1, name: rec.2))
+                    records.append(rec)
                 }
             }
             if lineBuffer.count > HelperProtocol.maxLineLength { lineBuffer.removeAll() }

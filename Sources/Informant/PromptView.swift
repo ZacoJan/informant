@@ -17,6 +17,40 @@
         var current: PromptRequest? { prompts.first { $0.id == currentID } }
         var isEmpty: Bool { prompts.isEmpty }
 
+        /// Apps whose place in the list changed within the last second. Their buttons do nothing
+        /// yet: a click could be meant for what was there before.
+        @Published private(set) var moved = Set<String>()
+        private var places: [String: Int] = [:]
+        private var movedAt: [String: Date] = [:]
+        private var arrived: [UUID: Date] = [:]
+
+        /// The prompts of one app that could be seen for a second.
+        func settled(_ prompts: [PromptRequest], now: Date = Date()) -> [PromptRequest] {
+            prompts.filter { arrived[$0.id].map { now.timeIntervalSince($0) >= 1 } ?? false }
+        }
+
+        /// Notes which apps are in another place now. `all` if what is above the list changed.
+        private func listChanged(all: Bool = false) {
+            var place = 0
+            var new: [String: Int] = [:]
+            for g in groups {
+                new[g.app.identity] = place
+                place += g.prompts.count + 2
+            }
+            let now = Date()
+            let changed = new.keys.filter { all || places[$0] != new[$0] }
+            places = new
+            movedAt = movedAt.filter { new[$0.key] != nil }
+            arrived = arrived.filter { id, _ in prompts.contains { $0.id == id } }
+            guard !changed.isEmpty else { return }
+            for app in changed { movedAt[app] = now }
+            moved = moved.union(changed).intersection(new.keys)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self = self else { return }
+                self.moved = self.moved.filter { self.movedAt[$0].map { $0 > now } ?? false }
+            }
+        }
+
         /// Waiting prompts grouped by app, in order of each app's first prompt.
         var groups: [(app: AppInfo, prompts: [PromptRequest])] {
             var order = [String]()
@@ -34,6 +68,8 @@
                 return
             }
             prompts.append(p)
+            arrived[p.id] = Date()
+            listChanged()
             if currentID == nil { show(p.id, byUser: false) }
         }
 
@@ -41,6 +77,7 @@
             guard let i = prompts.firstIndex(where: { $0.id == id }) else { return }
             let app = prompts[i].app.identity
             prompts.remove(at: i)
+            listChanged()
             guard currentID == id else { return }
             // Next, prefer another prompt from the same app.
             let next = prompts.first { $0.app.identity == app } ?? prompts.first
@@ -52,6 +89,7 @@
         func show(_ id: UUID, byUser: Bool) {
             pickedByUser = byUser
             currentID = id
+            listChanged(all: true)
         }
     }
 
@@ -100,14 +138,16 @@
                                 Text("\(group.prompts.count)").font(.caption).foregroundColor(.secondary)
                                 Spacer()
                                 Button("Allow all") { decideAll(group.prompts, allow: true) }
-                                    .controlSize(.small)
+                                    .controlSize(.small).disabled(queue.moved.contains(group.app.identity))
                                 Button("Block all") { decideAll(group.prompts, allow: false) }
-                                    .controlSize(.small)
+                                    .controlSize(.small).disabled(queue.moved.contains(group.app.identity))
                             }
                             ForEach(group.prompts) { p in
                                 Row(prompt: p, selected: p.id == queue.currentID)
                                     .contentShape(Rectangle())
-                                    .onTapGesture { queue.show(p.id, byUser: true) }
+                                    .onTapGesture {
+                                        queue.show(p.id, byUser: !queue.moved.contains(group.app.identity))
+                                    }
                             }
                         }
                     }
@@ -119,7 +159,7 @@
 
         /// Answers every prompt of one app for its website, or its address if it has no name.
         private func decideAll(_ prompts: [PromptRequest], allow: Bool) {
-            for p in prompts {
+            for p in queue.settled(prompts) {
                 let scope: PromptScope = p.hostname == nil ? .ip : .host
                 decide(p, allow ? .allowAlways(scope) : .block(scope))
             }
@@ -190,12 +230,8 @@
                         .resizable().frame(width: 40, height: 40)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(prompt.app.displayName).font(.headline)
-                        Text(
-                            prompt.app.signed
-                                ? (prompt.app.teamID.map { "Signed · Team \($0)" } ?? "Signed by Apple")
-                                : "Unsigned / ad-hoc"
-                        )
-                        .font(.caption).foregroundColor(.secondary)
+                        Text(prompt.app.origin).font(.caption).foregroundColor(.secondary)
+                            .lineLimit(2).truncationMode(.middle).help(prompt.app.path)
                     }
                     Spacer()
                     if queued > 0 {

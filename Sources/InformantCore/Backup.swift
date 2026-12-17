@@ -117,7 +117,7 @@ public struct Backup: Codable, Equatable, Sendable {
 
     private static func checked(_ rule: Rule) throws -> Rule {
         var r = try rule.validated()
-        if let app = r.appIdentity, app.isEmpty || app != AppInfo.cleanName(app, limit: 1024) {
+        if let app = r.appIdentity, !AppInfo.isValidIdentity(app) {
             throw ValidationError("invalid app in a rule")
         }
         // Ids from a file could clash with each other or with existing rules.
@@ -165,10 +165,26 @@ public struct Backup: Codable, Equatable, Sendable {
         return out
     }
 
-    /// The parts that let more through, contact a website or could cut off the network.
-    public var warnings: [String] {
+    /// The parts that let more through than now, contact a website or could cut off the network.
+    public func warnings(current: Settings? = nil) -> [String] {
         var out = [String]()
         if let s = settings {
+            if let old = current {
+                let countries = Set(old.blockedCountries).subtracting(s.blockedCountries).count
+                let networks = Set(old.blockedASNs).subtracting(s.blockedASNs).count
+                let lists = Set(old.enabledFeeds.filter { old.use(of: $0) == .block })
+                    .subtracting(s.enabledFeeds.filter { s.use(of: $0) == .block }).count
+                if countries + networks + lists > 0 {
+                    out.append(
+                        "Stops blocking \(countries) countries, \(networks) networks and \(lists) lists that are blocked now."
+                    )
+                }
+                if old.enforcement == .failClosed, s.enforcement == .failOpen { out.append("Turns off fail-closed.") }
+                if old.mode == .ask, s.mode != .ask { out.append("Stops asking about new connections.") }
+            }
+            if !s.vpnPresets.isEmpty, s.enforcement == .failClosed {
+                out.append("Lets every app reach any server on the ports of \(s.vpnPresets.count) VPN presets.")
+            }
             for f in s.customFeeds where f.isAllowList && s.enabledFeeds.contains(f.id) {
                 out.append("Opens every address on the list \"\(f.name)\" for all apps.")
             }
@@ -189,15 +205,24 @@ public struct Backup: Codable, Equatable, Sendable {
             guard r.action == .allow else { return false }
             switch r.target {
             case .any: return true
-            case .network(let c): return SpecialRanges.isTooBroad(c)
-            case .domain: return false
+            case .network(let c): return c.family == .v4 ? c.prefix <= 8 : c.prefix <= 20
+            case .domain(let d): return !Domain.isListable(d)
             }
         }
         for r in wide.prefix(5) {
-            let who = r.isAppOnly ? r.appName ?? AppInfo.shortName(identity: r.appIdentity ?? "") : "every app"
-            out.append("Allows \(who) to reach \(r.target).")
+            let id = AppInfo.cleanName(r.appIdentity ?? "", limit: 200)
+            let name = r.appName ?? AppInfo.shortName(identity: id)
+            // Anyone can write any name into a file, so show the program it really means too.
+            out.append("Allows \(r.isAppOnly ? "\(name) (\(id))" : "every app") to reach \(r.target).")
         }
         if wide.count > 5 { out.append("And \(wide.count - 5) more rules that allow very large ranges.") }
+        let allowed = (rules ?? []).compactMap { r -> CIDR? in
+            if r.action == .allow, case .network(let c) = r.target { return c }
+            return nil
+        }
+        if FeedSanity.coversTooMuch(CIDRSet(allowed)) {
+            out.append("Together, its rules allow a large part of the internet.")
+        }
         return out
     }
 }

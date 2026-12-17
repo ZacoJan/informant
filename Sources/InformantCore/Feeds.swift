@@ -72,14 +72,31 @@ public struct FeedParseResult: Equatable, Sendable {
 
     public var count: Int { entries.count + asns.count + domains.count }
 
-    /// The same list without domains that a list must not block.
+    /// The same list without what a list must not block.
     public func forBlocking() -> FeedParseResult {
-        var r = self
+        var r = withoutSharedRanges()
         r.domains = domains.filter { !Domain.isShared($0) }
         r.rejected += domains.count - r.domains.count
         if !notes.isEmpty, r.domains.count != domains.count {
             for d in Set(domains).subtracting(r.domains) { r.notes[d] = nil }
         }
+        return r
+    }
+
+    /// How many addresses a list may block in `SpecialRanges.sharedNetworks` through ranges of up to 256.
+    static let maxSharedAddresses = 4096
+
+    private func withoutSharedRanges() -> FeedParseResult {
+        func addressBits(_ c: CIDR) -> Int { c.family.bitWidth - c.prefix }
+        let shared = entries.filter { addressBits($0) > 0 && SpecialRanges.sharedNetworks.overlaps($0) }
+        guard !shared.isEmpty else { return self }
+        let small = shared.filter { addressBits($0) <= 8 }
+        let fits = small.reduce(0) { $0 + 1 << addressBits($1) } <= FeedParseResult.maxSharedAddresses
+        let bad = Set(fits ? shared.filter { addressBits($0) > 8 } : shared)
+        var r = self
+        r.entries = entries.filter { !bad.contains($0) }
+        r.rejected += entries.count - r.entries.count
+        if !notes.isEmpty { for c in bad { for e in FeedParseResult(entries: [c]).entryTexts { r.notes[e] = nil } } }
         return r
     }
 
@@ -107,6 +124,18 @@ public enum FeedSanity {
 
     public static func coversTooMuch(_ set: CIDRSet) -> Bool {
         set.v4Count > maxAddresses || set.v6Blocks > maxV6Blocks
+    }
+
+    /// What a list may really block: if it covers many servers of networks that much of the
+    /// internet runs on, whether one by one or by network number, none of those.
+    public static func withoutShared(_ set: CIDRSet) -> CIDRSet {
+        let (shared, rest) = set.split(by: SpecialRanges.sharedNetworks)
+        return shared.v4Count > 1 << 15 || shared.v6Blocks > 1024 * 0x1p-96 ? rest : set
+    }
+
+    /// Networks the user blocks by number may be larger than lists, but no provider has more.
+    public static func isTooLargeForANetwork(_ set: CIDRSet) -> Bool {
+        set.v4Count > 1 << 28 || set.v6Blocks > 0x1p17
     }
 
     /// Decides whether a new download may replace the previous list.

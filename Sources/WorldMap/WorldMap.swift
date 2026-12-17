@@ -20,57 +20,69 @@ public struct WorldMap {
     public var byCode: [String: Int]
 
     public init(data: Data) throws {
-        let b = [UInt8](data)
-        var pos = 0
-
-        func need(_ n: Int) throws {
-            guard n >= 0, pos + n <= b.count else { throw LoadError.truncated }
-        }
-        func u8() throws -> Int { try need(1); defer { pos += 1 }; return Int(b[pos]) }
-        func u16() throws -> Int { try need(2); defer { pos += 2 }; return Int(b[pos]) | Int(b[pos + 1]) << 8 }
-        func i16() throws -> Int16 { Int16(bitPattern: UInt16(try u16())) }
-        func f32() throws -> Float {
-            try need(4)
-            defer { pos += 4 }
-            let raw = UInt32(b[pos]) | UInt32(b[pos + 1]) << 8 | UInt32(b[pos + 2]) << 16 | UInt32(b[pos + 3]) << 24
-            return Float(bitPattern: raw)
-        }
-
-        try need(8)
-        guard Array(b[0..<8]) == Array("INFWMAP1".utf8) else { throw LoadError.badMagic }
-        pos = 8
-        let count = try u16()
-        var countries = [Country]()
-        countries.reserveCapacity(count)
-        for _ in 0..<count {
-            try need(2)
-            let code = String(decoding: b[pos..<pos + 2], as: UTF8.self)
-            pos += 2
-            let lon = Double(try f32()), lat = Double(try f32())
-            let nameLen = try u8()
-            try need(nameLen)
-            let name = String(decoding: b[pos..<pos + nameLen], as: UTF8.self)
-            pos += nameLen
+        var r = try MapReader(data, magic: "INFWMAP2")
+        countries = []
+        for _ in 0..<(try r.number(2)) {
+            let code = try r.text(2)
+            let lon = Double(try r.float()), lat = Double(try r.float())
+            let name = try r.text(try r.number(1))
             var rings = [[(Double, Double)]]()
-            for _ in 0..<(try u16()) {
-                let n = try u16()
-                try need(n * 4)
-                var ring = [(Double, Double)]()
-                ring.reserveCapacity(n)
-                for _ in 0..<n {
-                    let x = Double(try i16()) / 100, y = Double(try i16()) / 100
-                    ring.append((x, y))
-                }
-                rings.append(ring)
-            }
+            for _ in 0..<(try r.number(2)) { rings.append(try r.points()) }
             countries.append(Country(code: code, name: name, labelLon: lon, labelLat: lat, rings: rings))
         }
-        self.countries = countries
         byCode = Dictionary(countries.enumerated().map { ($1.code, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
     public func country(_ code: String) -> Country? {
         byCode[code].map { countries[$0] }
+    }
+}
+
+/// Reads the map files. Every read is checked, so a damaged file throws.
+struct MapReader {
+    private let b: [UInt8]
+    private var pos = 8
+
+    init(_ data: Data, magic: String) throws {
+        b = [UInt8](data)
+        guard b.count >= 8 else { throw WorldMap.LoadError.truncated }
+        guard b.starts(with: Array(magic.utf8)) else { throw WorldMap.LoadError.badMagic }
+    }
+
+    private mutating func take(_ n: Int) throws -> ArraySlice<UInt8> {
+        guard n <= b.count - pos else { throw WorldMap.LoadError.truncated }
+        defer { pos += n }
+        return b[pos..<pos + n]
+    }
+
+    /// A little-endian number of up to four bytes.
+    mutating func number(_ bytes: Int) throws -> Int { try take(bytes).reversed().reduce(0) { $0 << 8 | Int($1) } }
+    mutating func float() throws -> Float { Float(bitPattern: UInt32(try number(4))) }
+    mutating func text(_ bytes: Int) throws -> String { String(decoding: try take(bytes), as: UTF8.self) }
+    /// 1/100 degrees in two bytes.
+    mutating func degrees() throws -> Double { Double(Int16(bitPattern: UInt16(try number(2)))) / 100 }
+
+    /// A line of (longitude, latitude) pairs, each stored as the step from the one before.
+    mutating func points() throws -> [(Double, Double)] {
+        var out = [(Double, Double)]()
+        var lon = 0, lat = 0
+        for _ in 0..<(try number(2)) {
+            lon += try step()
+            lat += try step()
+            out.append((Double(lon) / 100, Double(lat) / 100))
+        }
+        return out
+    }
+
+    /// A varint: 0, -1, 1, -2, 2 and so on are 0, 1, 2, 3, 4.
+    private mutating func step() throws -> Int {
+        var v = 0
+        for shift in stride(from: 0, to: 28, by: 7) {
+            let byte = try number(1)
+            v |= (byte & 127) << shift
+            if byte < 128 { return v & 1 == 0 ? v / 2 : -(v / 2) - 1 }
+        }
+        throw WorldMap.LoadError.truncated
     }
 }
 

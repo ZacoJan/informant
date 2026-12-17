@@ -5,7 +5,7 @@
     import InformantCore
 
     // informant-dns receives open BPF descriptors from informantd, switches to
-    // `nobody`, enters a sandbox, and prints "A <ip> <ttl> <name>" for each DNS
+    // `nobody`, enters a sandbox, and prints "A <ip> <ttl> <server> <name>" for each DNS
     // response that answers a query it saw.
     //
     // `--selftest <ifname>` checks that the sandbox blocks moving a descriptor
@@ -82,7 +82,7 @@
             for frame in PacketParser.bpfFrames(buf) {
                 guard let d = PacketParser.udp(frame: frame, linkHeaderLength: captures[i].linkHeader) else { continue }
                 for a in tracker.process(d, now: now) {
-                    batch += HelperProtocol.dnsLine(ip: a.address, ttl: a.ttl, name: a.name)
+                    batch += HelperProtocol.dnsLine(ip: a.address, ttl: a.ttl, server: d.source, name: a.name)
                 }
             }
         }

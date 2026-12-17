@@ -115,6 +115,9 @@ public struct DomainAddresses {
 public struct ListedNames {
     private struct Seen {
         var name: String
+        /// Whose name it is, so that nobody can push out the addresses of others.
+        var domain: String
+        var last: Date
         var until: Date
     }
     private var lists: [String: DomainSet] = [:]
@@ -124,9 +127,11 @@ public struct ListedNames {
     /// a blocked address can belong to other sites too.
     public let lifetime: TimeInterval
     public let maxPerList: Int
+    public let maxPerDomain: Int
 
-    public init(lifetime: TimeInterval = 3600, maxPerList: Int = 4096) {
+    public init(lifetime: TimeInterval = 3600, maxPerList: Int = 4096, maxPerDomain: Int = 256) {
         self.lifetime = lifetime
+        self.maxPerDomain = max(1, maxPerDomain)
         self.maxPerList = max(1, maxPerList)
     }
 
@@ -144,19 +149,33 @@ public struct ListedNames {
     /// network or this Mac is ignored.
     public mutating func learn(ip: IPAddress, name: String, ttl: UInt32 = 0, now: Date = Date()) -> [String] {
         var new = [String]()
+        lazy var domain = Domain.registrable(name)
         for (id, domains) in lists where domains.covers(name) {
             guard !SpecialRanges.reserved.contains(ip) else { return [] }
             if seen[id]?[ip] == nil {
                 new.append(id)
-                if let s = seen[id], s.count >= maxPerList, let oldest = s.min(by: { $0.value.until < $1.value.until })
-                {
-                    seen[id]![oldest.key] = nil
-                }
+                makeRoom(in: id, for: domain)
             }
             let until = now.addingTimeInterval(min(max(lifetime, Double(ttl)), 86400))
-            seen[id, default: [:]][ip] = Seen(name: name, until: until)
+            seen[id, default: [:]][ip] = Seen(name: name, domain: domain, last: now, until: until)
         }
         return new
+    }
+
+    /// Forgets the address seen longest ago: of this domain if it has many, else of the one with
+    /// the most if the list is full.
+    private mutating func makeRoom(in id: String, for domain: String) {
+        guard let ips = seen[id], ips.count >= min(maxPerDomain, maxPerList) else { return }
+        var counts = [domain: 1]
+        for s in ips.values { counts[s.domain, default: 0] += 1 }
+        var from = domain
+        if counts[domain]! <= maxPerDomain {
+            guard ips.count >= maxPerList else { return }
+            if let most = counts.max(by: { $0.value < $1.value }), most.value > counts[domain]! { from = most.key }
+        }
+        if counts[from]! == 1, from == domain { from = counts.keys.first { $0 != domain } ?? domain }
+        let oldest = ips.filter { $0.value.domain == from }.min { $0.value.last < $1.value.last }
+        if let o = oldest { seen[id]![o.key] = nil }
     }
 
     /// Returns true if any address was forgotten.
@@ -255,4 +274,21 @@ public struct RecentKeys {
     }
 
     public func contains(_ key: String) -> Bool { set.contains(key) }
+}
+
+/// Counts the bytes on their way to a reader that may have stopped reading.
+public struct SendBacklog {
+    public private(set) var bytes = 0
+    public let limit: Int
+
+    public init(limit: Int) { self.limit = limit }
+
+    /// False if this does not fit any more. A message on its own always fits.
+    public mutating func add(_ n: Int) -> Bool {
+        guard bytes == 0 || n <= limit - bytes else { return false }
+        bytes += n
+        return true
+    }
+
+    public mutating func sent(_ n: Int) { bytes = max(0, bytes - n) }
 }

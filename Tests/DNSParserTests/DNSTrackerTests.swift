@@ -108,10 +108,10 @@ final class DNSTrackerTests: XCTestCase {
         XCTAssertNil(DNSParser.parse(two[...]))
     }
 
-    func testTooManyRecordsAreCapped() {
+    func testEveryRecordCounts() {
         let records = (0..<200).map { i in a("many.test", [192, 0, 2, UInt8(i % 250)]) }
         let m = response(id: 3, "many.test", records)
-        XCTAssertEqual(DNSParser.answers(m[...]).count, 64)
+        XCTAssertEqual(DNSParser.answers(m[...]).count, 200)
     }
 
     // MARK: UDP extraction
@@ -286,5 +286,53 @@ final class DNSTrackerTests: XCTestCase {
             XCTAssertTrue(t.process(d).isEmpty)
             _ = PacketParser.udp(frame: junk[...], linkHeaderLength: Int.random(in: 0...14, using: &rng))
         }
+    }
+
+    func testUnusualNamesCannotHideAnAddress() {
+        func learned(_ q: String, _ records: [[UInt8]]) -> [String] {
+            DNSParser.answers(response(id: 1, q, records)[...]).map { "\($0.name) \($0.address)" }
+        }
+        let ip: [UInt8] = [45, 66, 77, 88]
+        for alias in ["-x.evil.net", "a!b.evil.net", "x-.evil.net"] {
+            XCTAssertEqual(
+                learned("www.evil.com", [cname("www.evil.com", alias), a(alias, ip)]), ["www.evil.com 45.66.77.88"],
+                alias)
+        }
+        XCTAssertEqual(learned("a-.evil.com", [a("a-.evil.com", ip)]), ["evil.com 45.66.77.88"])
+        XCTAssertEqual(learned("-.com", [a("-.com", ip)]), [], "nothing is left of it")
+        XCTAssertEqual(learned("evil.com", (0..<80).map { a("evil.com", [45, 66, 77, $0]) }).count, 80)
+        // A loop ends.
+        XCTAssertEqual(learned("a.com", [cname("a.com", "b.com"), cname("b.com", "a.com"), a("b.com", ip)]).count, 1)
+    }
+
+    func testAddressHintsOfHTTPSRecords() {
+        let hints = cat(
+            u16(1), [0], u16(1), u16(3), [2], Array("h2".utf8), u16(4), u16(8), [45, 66, 77, 88, 45, 66, 77, 89],
+            u16(6),
+            u16(16), [0x26, 0x06], [UInt8](repeating: 0, count: 13), [9])
+        func record(_ data: [UInt8]) -> [UInt8] {
+            cat(name("evil.com"), u16(65), u16(1), u32(60), u16(data.count), data)
+        }
+        XCTAssertEqual(
+            DNSParser.answers(response(id: 1, "evil.com", [record(hints)])[...]).map(\.address.description),
+            ["45.66.77.88", "45.66.77.89", "2606::9"])
+        for n in 0..<hints.count {
+            _ = DNSParser.answers(response(id: 1, "evil.com", [record(Array(hints[..<n]))])[...])
+        }
+    }
+
+    func testUnwantedPacketsCostLittle() {
+        // Many long names, as an answer to nothing.
+        let long = (0..<4).map { _ in String(repeating: "a", count: 60) }.joined(separator: ".")
+        var m = cat(header(id: 9, response: true, an: 110), name(long), u16(1), u16(1))
+        for _ in 0..<110 { m += cat([0xc0, 0x0c], u16(5), u16(1), u32(1), u16(2), [0xc0, 0x0c]) }
+        let d = UDPDatagram(
+            source: IPAddress("9.9.9.9")!, destination: IPAddress("192.168.1.2")!, sourcePort: 53,
+            destinationPort: 5000,
+            payload: m[...])
+        var t = DNSQueryTracker()
+        let start = Date()
+        for _ in 0..<2000 { XCTAssertTrue(t.process(d).isEmpty) }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
     }
 }

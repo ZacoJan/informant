@@ -9,6 +9,13 @@
         var interfaces: [String] = []
         var vpnInterfaces: [String] = []
         var essentials: [CIDR] = []
+        var dnsServers: Set<IPAddress> = []
+
+        /// Only servers this Mac uses may say where a name is: any program can ask a server
+        /// of its own. With a DNS server on this Mac, nobody knows which ones that asks.
+        func trusts(dnsServer ip: IPAddress) -> Bool {
+            dnsServers.contains(ip) || dnsServers.contains(where: \.isLoopback)
+        }
 
         static let vpnPrefixes = ["utun", "ipsec", "ppp", "tun", "tap", "wg"]
 
@@ -23,7 +30,7 @@
                 var p = head
                 while let cur = p {
                     defer { p = cur.pointee.ifa_next }
-                    let flags = Int32(cur.pointee.ifa_flags)
+                    let flags = Int32(truncatingIfNeeded: cur.pointee.ifa_flags)
                     guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0, let sa = cur.pointee.ifa_addr else {
                         continue
                     }
@@ -62,6 +69,7 @@
                     for srv in servers {
                         if let ip = IPAddress(srv.split(separator: "%").first.map(String.init) ?? srv) {
                             nets.insert(CIDR(host: ip))
+                            s.dnsServers.insert(ip.unmapped)
                         }
                     }
                 }

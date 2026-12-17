@@ -241,9 +241,11 @@
         @ViewState private var reading = false
 
         private var allow: Bool { target?.isAllowList ?? (use == .allow) }
-        private var found: FeedParseResult {
+        /// What of it can be used. Worked out once, since the lists can be long.
+        @ViewState private var found = FeedParseResult()
+        private func findUsable() {
             let list = file?.list ?? pasted
-            return allow ? list : list.forBlocking()
+            found = allow ? list : list.forBlocking()
         }
 
         var body: some View {
@@ -314,8 +316,10 @@
                 }
             }
             .padding(16).frame(width: 520)
+            .onChange(of: use) { _ in findUsable() }
             .onChange(of: text) { t in
                 guard !t.isEmpty || file == nil else { return }
+                defer { findUsable() }
                 problem = nil
                 file = nil
                 guard t.utf8.count <= FeedCatalog.maxDownloadBytes else {
@@ -387,6 +391,7 @@
                     case .success(let list):
                         text = ""
                         file = (url.lastPathComponent, list)
+                        findUsable()
                         if name.isEmpty { name = url.deletingPathExtension().lastPathComponent }
                     }
                 }
@@ -410,17 +415,28 @@
                 }
                 close()
             } else {
-                let entries = found.annotated(note: note, until: expiry.day).text
-                guard entries.utf8.count <= Backup.maxListBytes else {
-                    problem = "That is too much with a note on every entry. Use a shorter note, or none."
-                    return
+                reading = true
+                let (list, note, until) = (found, note, expiry.day)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let entries = list.annotated(note: note, until: until).text
+                    DispatchQueue.main.async {
+                        reading = false
+                        send(entries)
+                    }
                 }
-                let request: DaemonRequest =
-                    target.map { .extendList(id: $0.id, text: entries) }
-                    ?? .importList(name: name, text: entries, use: use)
-                client.send(request) { resp in
-                    if case .error(let e) = resp { problem = e } else { close() }
-                }
+            }
+        }
+
+        private func send(_ entries: String) {
+            guard entries.utf8.count <= Backup.maxListBytes else {
+                problem = "That is too much with a note on every entry. Use a shorter note, or none."
+                return
+            }
+            let request: DaemonRequest =
+                target.map { .extendList(id: $0.id, text: entries) }
+                ?? .importList(name: name, text: entries, use: use)
+            client.send(request) { resp in
+                if case .error(let e) = resp { problem = e } else { close() }
             }
         }
     }
