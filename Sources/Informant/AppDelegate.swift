@@ -6,9 +6,7 @@
     import SwiftUI
     import WorldMap
 
-    final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate,
-        NSWindowDelegate
-    {
+    final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
         let client: DaemonClient
 
         init(client: DaemonClient = DaemonClient()) {
@@ -20,13 +18,13 @@
         private let prefs = Preferences(store: .standard)
         private var statusItem: NSStatusItem!
         private var window: NSWindow?
-        private var promptPanel: NSPanel?
+        private var promptPanel: ClickPanel?
         let promptQueue = PromptQueue()
         private var promptCancellables = Set<AnyCancellable>()
         private var shownRevertDeadline: Date?
-        private var popover: NSPopover?
-        private var popoverSize: AnyCancellable?
-        private var popoverClosed = 0.0
+        private var mapPanel: MapPanel?
+        private var mapSize: AnyCancellable?
+        private var mapClosed = 0.0
         private var cancellables = Set<AnyCancellable>()
         private var notifier: Notifier?
         private var updates: UpdateCheck?
@@ -97,11 +95,11 @@
         @objc private func iconClicked() {
             let e = NSApp.currentEvent
             let right = e?.type == .rightMouseDown || e?.modifierFlags.contains(.control) == true
-            if right { showIconMenu() } else { togglePopover() }
+            if right { showIconMenu() } else { toggleMap() }
         }
 
         private func showIconMenu() {
-            closePopover()
+            closeMap()
             let menu = optionsMenu()
             menu.delegate = self
             // While the icon has a menu, a click opens that. menuDidClose removes it.
@@ -111,47 +109,39 @@
 
         func menuDidClose(_ menu: NSMenu) { statusItem.menu = nil }
 
-        private func togglePopover() {
-            if popover != nil { return closePopover() }
+        private func toggleMap() {
+            if mapPanel != nil { return closeMap() }
             // The click that closed the map must not open it again.
-            guard let button = statusItem.button, ProcessInfo.processInfo.systemUptime - popoverClosed > 0.3 else {
+            guard let button = statusItem.button, ProcessInfo.processInfo.systemUptime - mapClosed > 0.3 else {
                 return
             }
-            let content = NSViewController()
-            content.view = NSHostingView(
-                rootView: MapPopover(
-                    client: client, prefs: prefs, geo: geo,
-                    openMap: { [weak self] in
-                        self?.prefs.tab = .map
-                        self?.openWindow()
-                    },
-                    showOptions: { [weak self] in
-                        self?.optionsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-                    }))
-            let p = NSPopover()
-            p.behavior = .transient
-            p.delegate = self
-            p.contentViewController = content
-            popover = p
-            // Also sets the first size.
-            popoverSize = prefs.$popoverConnections.sink { [weak p] on in
-                p?.contentSize = MapPopover.size(connections: on)
+            let view = MapPopover(
+                client: client, prefs: prefs, geo: geo,
+                openMap: { [weak self] in
+                    self?.prefs.tab = .map
+                    self?.openWindow()
+                },
+                showOptions: { [weak self] in
+                    self?.optionsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+                })
+            let size = MapPopover.size(connections: prefs.popoverConnections)
+            let m = MapPanel(view, size: size, under: button) { [weak self] in self?.mapDidClose() }
+            mapPanel = m
+            m.show(size: size)
+            mapSize = prefs.$popoverConnections.dropFirst().sink { [weak m] on in
+                m?.resize(to: MapPopover.size(connections: on))
             }
-            // Without this, a click elsewhere would not close it.
-            NSApp.activate(ignoringOtherApps: true)
-            p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            content.view.window?.makeKey()
         }
 
-        private func closePopover() { popover?.close() }
+        private func closeMap() { mapPanel?.close() }
 
         /// Lets go of the map, so that nothing runs while it is closed.
-        func popoverDidClose(_ notification: Notification) {
-            popoverClosed = ProcessInfo.processInfo.systemUptime
-            popoverSize = nil
-            // Not while the popover is still closing.
-            let closed = popover
-            popover = nil
+        private func mapDidClose() {
+            mapClosed = ProcessInfo.processInfo.systemUptime
+            mapSize = nil
+            // Not while a click in it is still being handled.
+            let closed = mapPanel
+            mapPanel = nil
             DispatchQueue.main.async { withExtendedLifetime(closed) {} }
         }
 
@@ -209,7 +199,7 @@
         }
 
         @objc func openWindow() {
-            closePopover()
+            closeMap()
             if window == nil {
                 let root = MainView(client: client, prefs: prefs, geo: geo)
                 let w = NSWindow(
@@ -248,7 +238,7 @@
         @objc private func setFailOpen() { client.update { $0.enforcement = .failOpen } }
 
         @objc private func setFailClosed() {
-            closePopover()
+            closeMap()
             let a = AppDelegate.failClosedAlert()
             NSApp.activate(ignoringOtherApps: true)
             if a.runModal() == .alertFirstButtonReturn { client.update { $0.enforcement = .failClosed } }
@@ -325,7 +315,7 @@
                 if let d = decision { self.client.answer(prompt, d) }
                 self.promptResolved(prompt.id)
             }
-            let panel = NSPanel(
+            let panel = ClickPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 460, height: 280),
                 styleMask: [.titled, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: false)
             panel.title = "Informant"
@@ -333,7 +323,7 @@
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.contentView = PromptHostingView(rootView: view)
+            panel.contentView = ClickHostingView(rootView: view)
             promptPanel = panel
             resizePromptPanel()
             panel.orderFrontRegardless()
@@ -361,13 +351,6 @@
             promptPanel?.close()
             promptPanel = nil
         }
-    }
-
-    /// Takes the first click even if Informant is active without a key window, as
-    /// after closing the map. The delay in `PromptView` still guards against
-    /// clicks meant for something else.
-    private final class PromptHostingView<V: View>: NSHostingView<V> {
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     }
 
     /// Country names, map shapes and the places of addresses, from the bundled

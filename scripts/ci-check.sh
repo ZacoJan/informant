@@ -717,17 +717,27 @@ gui-interact)
         return 1
     }
     settings '{"mode":"ask"}'
-    say "status menu"
-    ui "click $MB" >/dev/null
-    sleep 4
-    screencapture -x "$SHOTS/screen-menu-map.png" || true
-    osascript -e 'tell application "System Events" to key code 53' # Escape
-    sleep 1
-    right_click_icon() {
+    click_icon() { # left|right
         pos="$(ui "get position of $MB" | tr -d ' ')"
-        swift "$ROOT/scripts/ui-click.swift" right "$((${pos%,*} + 8))" "$((${pos#*,} + 8))"
+        swift "$ROOT/scripts/ui-click.swift" "$1" "$((${pos%,*} + 8))" "$((${pos#*,} + 8))"
         sleep 2
     }
+    right_click_icon() { click_icon right; }
+    map_width() { swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" width; }
+    say "the first click opens the map and its connections, while another app is in front"
+    osascript -e 'tell application "Finder" to activate'; sleep 1
+    click_icon left
+    screencapture -x "$SHOTS/screen-menu-map.png" || true
+    closed_list="$(map_width)" || die "the first click on the icon did not open the map"
+    # Connections sits 60 pt from the right and 20 pt from the bottom.
+    swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" 60 20
+    sleep 2
+    screencapture -x "$SHOTS/screen-menu-map-connections.png" || true
+    [ "$(map_width)" -gt "$closed_list" ] || die "the first click on Connections did nothing"
+    osascript -e 'tell application "System Events" to key code 53' # Escape
+    sleep 1
+    if map_width >/dev/null; then die "Escape did not close the map"; fi
+    say "status menu"
     right_click_icon
     ui "get name of every menu item of menu 1 of $MB" | tee /tmp/menu.txt
     screencapture -x "$SHOTS/screen-menu.png" || true

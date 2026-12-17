@@ -9,7 +9,7 @@
     /// The daemon's state. Everything here runs on `Daemon.queue`.
     final class Daemon {
         static let queue = DispatchQueue(label: "com.informant.daemon")
-        static let version = "0.2.0"
+        static let version = "0.2.1"
 
         private(set) var config = Config()
         private let pf = PFController()

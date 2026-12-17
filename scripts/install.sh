@@ -2,7 +2,7 @@
 # Informant installer. No Apple Developer ID is required.
 #
 #   sudo ./install.sh                # from an extracted release folder
-#   sudo ./install.sh --archive informant-0.2.0-arm64.tar.gz [--sha256 <hex>]
+#   sudo ./install.sh --archive informant-0.2.1-arm64.tar.gz [--sha256 <hex>]
 #   make install                     # from a source checkout (builds first)
 #
 # What it does (and nothing else):
