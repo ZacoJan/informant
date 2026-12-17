@@ -44,9 +44,12 @@ extension VerdictReason {
     }
 
     /// Labels of the choices, as stored in the history.
-    static let choiceLabels = Set(
-        [.allowRule(UUID()), .appRule(UUID()), .temporaryAllow, .allowList(""), .vpnPreset, .vpnInterface]
-            .map(\VerdictReason.label))
+    static let choiceLabels: Set<String> = {
+        let choices: [VerdictReason] = [
+            .allowRule(UUID()), .appRule(UUID()), .temporaryAllow, .allowList(""), .vpnPreset, .vpnInterface,
+        ]
+        return Set(choices.map { $0.label })
+    }()
 }
 
 extension Verdict {

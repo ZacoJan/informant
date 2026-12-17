@@ -333,7 +333,7 @@
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.contentView = NSHostingView(rootView: view)
+            panel.contentView = PromptHostingView(rootView: view)
             promptPanel = panel
             resizePromptPanel()
             panel.orderFrontRegardless()
@@ -361,6 +361,13 @@
             promptPanel?.close()
             promptPanel = nil
         }
+    }
+
+    /// Takes the first click even if Informant is active without a key window, as
+    /// after closing the map. The delay in `PromptView` still guards against
+    /// clicks meant for something else.
+    private final class PromptHostingView<V: View>: NSHostingView<V> {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     }
 
     /// Country names, map shapes and the places of addresses, from the bundled

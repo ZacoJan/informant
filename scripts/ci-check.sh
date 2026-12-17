@@ -748,6 +748,8 @@ gui-interact)
     swift "$ROOT/scripts/ui-click.swift" Informant Informant 41 27 || die "prompt panel not on screen"
     # Another program may have asked first, so any new block counts.
     blocked() { json '[r for r in s["config"]["rules"] if r["action"]=="block" and r["id"] not in "'"$old"'"][0]["id"]'; }
+    sleep 1
+    screencapture -x "$SHOTS/screen-after-block.png" || true
     wait_for 10 "Block click reached the daemon" blocked
     unrule "$(blocked)"
     say "confirm fail-closed from the alert"
