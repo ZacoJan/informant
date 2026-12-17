@@ -255,7 +255,7 @@
         /// Sample data covering the main visual states.
         struct Sample {
             let status = DaemonStatus(
-                version: "0.1.0", monitor: "NetworkStatistics", pfActive: true, pfError: nil,
+                version: "0.2.0", monitor: "NetworkStatistics", pfActive: true, pfError: nil,
                 failClosedRevertDeadline: nil, dnsHelperRunning: true, droppedEvents: 0,
                 countryEntries: 14_210, feedEntries: 1_342, dnsNames: 812)
             var config: Config {

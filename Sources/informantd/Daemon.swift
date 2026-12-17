@@ -9,7 +9,7 @@
     /// The daemon's state. Everything here runs on `Daemon.queue`.
     final class Daemon {
         static let queue = DispatchQueue(label: "com.informant.daemon")
-        static let version = "0.1.0"
+        static let version = "0.2.0"
 
         private(set) var config = Config()
         private let pf = PFController()
@@ -401,8 +401,11 @@
             )
         }
 
+        /// Whether the user wants to be asked now.
+        private var asks: Bool { config.settings.mode == .ask && !config.panic }
+
         private func maybePrompt(_ e: FlowEvent) {
-            guard config.settings.mode == .ask, !config.panic else { return }
+            guard asks else { return }
             switch e.verdict.reason {
             case .defaultAllow, .defaultBlock, .allowRule, .temporaryAllow: break
             default: return
@@ -410,7 +413,8 @@
             let ip = e.remote
             // Wait briefly for the DNS name so the prompt can show it.
             Daemon.queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let self = self else { return }
+                // The mode can have changed since.
+                guard let self = self, self.asks else { return }
                 let hostname = e.hostname ?? self.dns.name(for: ip)
                 let destKey = "\(e.app.pid)|\(hostname.map(Domain.registrable) ?? ip.description)"
                 if self.allowOnce[destKey] != nil { return }
@@ -887,9 +891,11 @@
             if countriesChanged { rebuildCountries() }
             if listsChanged { loadLists() }
             rebuildPolicy(now: true)
-            // One answer can cover other waiting prompts, such as a whole country.
+            // One answer can cover other waiting prompts, such as a whole country. Monitoring only
+            // and panic mode ask nothing, so all of them go.
             resolvePrompts {
-                config.settles(app: $0.app.identity, ip: $0.remote, hostname: $0.hostname, country: $0.country)
+                !asks
+                    || config.settles(app: $0.app.identity, ip: $0.remote, hostname: $0.hostname, country: $0.country)
             }
             server?.broadcast(.config(config))
             server?.broadcast(.status(status()))

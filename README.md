@@ -4,7 +4,6 @@
 Free, open-source firewall and live connection map for Apple Silicon Macs.</p>
 
 ![Live map: allowed traffic flies between you and the world, blocked connections stop on the way](docs/images/live-map.svg)
-<p align="center"><sub>Animated from the app's own map, with made-up connections.</sub></p>
 
 ## Install in one line
 
