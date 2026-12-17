@@ -1,6 +1,7 @@
-/// Ranges that are never blocked, so a bad list cannot cut off the local network.
+/// Address ranges with a special meaning. They keep a bad list, or a hostile
+/// network, from blocking or opening too much.
 public enum SpecialRanges {
-    /// Reserved, non-routable ranges (RFC 6890). Feed entries that overlap
+    /// Reserved ranges (RFC 6890) and multicast. List entries that overlap
     /// them are dropped.
     public static let reserved: CIDRSet = CIDRSet(
         [
@@ -17,13 +18,13 @@ public enum SpecialRanges {
         "::1/128", "fe80::/10", "ff00::/8",
     ].compactMap(CIDR.init)
 
-    /// Private networks (LAN, CGNAT, ULA). Allowed when "Allow private
-    /// networks" is on.
+    /// Private networks (LAN, CGNAT, ULA). Always allowed when
+    /// `allowPrivateNetworks` is on.
     public static let privateNetworks: [CIDR] = [
         "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
     ].compactMap(CIDR.init)
 
-    /// Feed entries broader than this are rejected.
+    /// Too broad for a list entry or a block rule.
     public static func isTooBroad(_ c: CIDR) -> Bool {
         c.family == .v4 ? c.prefix < 8 : c.prefix < 16
     }

@@ -11,13 +11,13 @@ let package = Package(
         .target(name: "GeoIP", dependencies: ["InformantCore"]),
         .target(name: "WorldMap"),
 
-        // Thin C layer over Darwin APIs (libproc, BPF, sandbox, NetworkStatistics, posix_spawn).
+        // Thin C layer over Darwin APIs (libproc, BPF, sandbox, NetworkStatistics, posix_spawn) and zlib.
         .target(name: "CInformant", linkerSettings: [.linkedLibrary("z", .when(platforms: [.macOS]))]),
 
         .executableTarget(name: "informantd", dependencies: ["InformantCore", "GeoIP", "CInformant"]),
         .executableTarget(name: "informant-dns", dependencies: ["InformantCore", "DNSParser", "CInformant"]),
         .executableTarget(name: "informant-feeds", dependencies: ["InformantCore", "CInformant"]),
-        .executableTarget(name: "Informant", dependencies: ["InformantCore", "WorldMap"]),
+        .executableTarget(name: "Informant", dependencies: ["InformantCore", "GeoIP", "WorldMap"]),
 
         .testTarget(name: "InformantCoreTests", dependencies: ["InformantCore"]),
         .testTarget(name: "DNSParserTests", dependencies: ["DNSParser", "InformantCore"]),

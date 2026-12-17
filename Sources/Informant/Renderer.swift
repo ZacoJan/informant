@@ -21,7 +21,7 @@
             client.loadPreview(
                 status: sample.status, config: sample.config, flows: sample.flows,
                 prompts: [sample.prompt], feeds: sample.feeds)
-            client.history.record(sample.flows)
+            client.history.record(sample.flows, lists: sample.config.settings.listNames)
             client.previewStatistics = sample.statistics
             client.previewLanes = sample.lanes
             let prefs = Preferences(store: nil)
@@ -38,7 +38,7 @@
                     NSSize(width: 1000, height: 640)
                 ),
                 (
-                    "connections", AnyView(ConnectionsView(client: client, geo: geo).padding()),
+                    "connections", AnyView(ConnectionsView(client: client, prefs: prefs, geo: geo).padding()),
                     NSSize(width: 1000, height: 560)
                 ),
                 (
@@ -110,6 +110,11 @@
                     AnyView(MapTab(client: client, prefs: prefs, geo: geo)),
                     NSSize(width: 1000, height: 640)
                 ),
+                (
+                    "map-zoomed",
+                    AnyView(MapTab(client: client, prefs: prefs, geo: geo, initialZoom: (8, -85, 39))),
+                    NSSize(width: 1000, height: 640)
+                ),
             ]
             let queue = PromptQueue()
             for p in sample.queue { queue.add(p) }
@@ -153,7 +158,30 @@
                     AnyView(RuleEditor(draft: appDraft, apps: apps, save: { _, _ in }, cancel: {})),
                     NSSize(width: 520, height: 380)
                 ),
-                ("add-list", AnyView(AddListSheet(client: client) {}), NSSize(width: 520, height: 420)),
+                ("add-list", AnyView(AddListSheet(client: client) {}), NSSize(width: 520, height: 500)),
+                (
+                    "list-entries",
+                    AnyView(
+                        EntriesSheet(
+                            client: client, list: sample.config.settings.customFeeds[0],
+                            content: FeedParser.parse(
+                                "45.9.148.1 # until 2099-01-31 SSH attacks on the honeypot\n45.9.149.0/24\nevil.example # until 2020-01-01 old campaign"
+                            )
+                        ) {}), NSSize(width: 640, height: 470)
+                ),
+                (
+                    "past-contacts",
+                    AnyView(
+                        PastContactsSheet(
+                            list: "My honeypot",
+                            contacts: [
+                                PastContact(
+                                    app: "Slack", appID: Sample.slack.identity,
+                                    address: SeenAddress(ip: IPAddress("45.9.148.1")!, host: "evil.example"),
+                                    last: Date(timeIntervalSince1970: 1_765_800_000), count: 4)
+                            ]
+                        ) {}), NSSize(width: 600, height: 460)
+                ),
                 (
                     "import", AnyView(ImportSheet(client: client, prefs: prefs, pending: pending) {}),
                     NSSize(width: 500, height: 420)
@@ -224,7 +252,7 @@
             return FileManager.default.createFile(atPath: path, contents: png)
         }
 
-        /// Sample data covering every visual state.
+        /// Sample data covering the main visual states.
         struct Sample {
             let status = DaemonStatus(
                 version: "0.1.0", monitor: "NetworkStatistics", pfActive: true, pfError: nil,
@@ -250,7 +278,11 @@
                         action: .block, target: .network(CIDR("203.0.113.0/24")!),
                         created: Date(timeIntervalSince1970: 1_765_200_000)),
                 ]
+                c.settings.customFeeds = [
+                    FeedSource(importedAs: "My honeypot", info: "Imported. Never changes by itself.")
+                ]
                 c.settings.enabledFeeds = ["c2intel", "spamhaus-asndrop", "spamhaus-drop"]
+                c.settings.flagOnly = ["c2intel"]
                 c.settings.blockedASNs = [64495]
                 return c
             }
@@ -314,7 +346,7 @@
                     ),
                     (
                         Sample.curl, "185.199.108.133", "raw.githubusercontent.com", "NL", 443, .established,
-                        Verdict(allowed: true, reason: .defaultAllow)
+                        Verdict(allowed: true, reason: .defaultAllow, flaggedBy: "c2intel")
                     ),
                     (
                         Sample.curl, "45.155.205.233", nil, "NL", 8080, .connecting,
@@ -375,15 +407,21 @@
 
             /// Arrows caught in flight.
             var lanes: [LiveLanes.Lane] {
-                let rows: [(String, TrafficDirection, Bool, Double, Double?)] = [
-                    ("US", .inbound, false, 7, 0.55), ("US", .outbound, false, 3, 0.35),
-                    ("DE", .inbound, false, 4, 0.8), ("JP", .outbound, false, 2, 0.6),
-                    ("CN", .inbound, false, 3, 0.4), ("CN", .outbound, false, 5, 0.7),
-                    ("BR", .inbound, false, 2, nil), ("RU", .outbound, true, 2.5, 0.9),
+                let ashburn = MapPlace(country: "US", state: "Virginia", town: "Ashburn", lon: -77.5, lat: 39.0)
+                let frankfurt = MapPlace(country: "DE", state: "Hesse", town: "Frankfurt", lon: 8.7, lat: 50.1)
+                let tokyo = MapPlace(country: "JP", state: "Tokyo", town: "Tokyo", lon: 139.7, lat: 35.7)
+                let china = MapPlace(country: "CN", lon: 106.3, lat: 32.5)
+                let saoPaulo = MapPlace(country: "BR", state: "São Paulo", town: "São Paulo", lon: -46.6, lat: -23.5)
+                let moscow = MapPlace(country: "RU", state: "Moscow", town: "Moscow", lon: 37.6, lat: 55.8)
+                let rows: [(MapPlace, TrafficDirection, Bool, Double, Double?)] = [
+                    (ashburn, .inbound, false, 7, 0.55), (ashburn, .outbound, false, 3, 0.35),
+                    (frankfurt, .inbound, false, 4, 0.8), (tokyo, .outbound, false, 2, 0.6),
+                    (china, .inbound, false, 3, 0.4), (china, .outbound, false, 5, 0.7),
+                    (saoPaulo, .inbound, false, 2, nil), (moscow, .outbound, true, 2.5, 0.9),
                 ]
                 return rows.map {
                     LiveLanes.Lane(
-                        key: LiveLanes.Key(country: $0.0, direction: $0.1, blocked: $0.2), width: $0.3, opacity: 1,
+                        key: LiveLanes.Key(place: $0.0, direction: $0.1, blocked: $0.2), width: $0.3, opacity: 1,
                         progress: $0.4)
                 }
             }

@@ -11,8 +11,11 @@
     ///   snapshot [flows]                       full snapshot as JSON
     ///   request '<DaemonRequest JSON>'         send one request, print the response
     ///   statistics [hours]                     traffic totals by app, country, kind and hour
-    ///   import <file> [name]                   block the addresses and networks in a file
+    ///   import <file> [name]                   block the addresses, networks and domains in a file
+    ///   import-flag <file> [name]              only mark connections to them
     ///   import-allow <file> [name]             allow them for every app instead
+    ///   extend <list> <file>                   add the entries in a file to a list imported before
+    ///   log [hours] [csv]                      your saved connections, as JSON lines or CSV (without sudo)
     ///   answer-prompt <match> '<decision>' [s] wait up to s seconds for a prompt whose host
     ///                                          contains, or IP equals, one of the comma-separated
     ///                                          <match> values, then answer it
@@ -41,24 +44,47 @@
                     return fail("no reply from informantd")
                 }
                 return print(resp)
-            case "import", "import-allow":
+            case "log":
+                let hours = args.count > 1 ? Double(args[1]) ?? 24 : 24
+                let format = args.count > 2 ? LogFormat(rawValue: args[2]) : .json
+                guard let f = format, hours > 0, args.count < 4 else { return usage() }
+                do {
+                    _ = try HistoryStore(readingOnly: ()).exportLog(
+                        hours: hours, scope: .all, format: f, to: .standardOutput)
+                    return 0
+                } catch { return fail("\(error)") }
+            case "import", "import-flag", "import-allow":
                 guard args.count == 2 || args.count == 3 else { return usage() }
                 let data: Data
                 do { data = try ListSource.readFile(args[1]) } catch { return fail("\(args[1]): \(error)") }
-                let list = FeedParser.read(data)
-                guard list.count > 0 else { return fail("no IP addresses or network numbers found") }
+                var list = FeedParser.read(data)
+                guard list.count > 0 else { return fail("no IP addresses, network numbers or domains found") }
                 let name =
                     args.count > 2
                     ? args[2] : ((args[1] as NSString).lastPathComponent as NSString).deletingPathExtension
-                guard
-                    let resp = Connection().send(.importList(name: name, text: list.text, allow: cmd == "import-allow"))
-                else {
+                let use: ListUse = cmd == "import" ? .block : cmd == "import-flag" ? .flag : .allow
+                if use != .allow { list = list.forBlocking() }
+                guard let resp = Connection().send(.importList(name: name, text: list.text, use: use)) else {
                     return fail("no reply from informantd")
                 }
                 if case .ok = resp {
                     Swift.print(
-                        "\(list.entries.count) addresses or ranges, \(list.asns.count) networks, \(list.rejected) not used"
+                        "\(list.entries.count) addresses or ranges, \(list.asns.count) networks, \(list.domains.count) domains, \(list.rejected) not used"
                     )
+                }
+                return print(resp)
+            case "extend":
+                guard args.count == 3 else { return usage() }
+                let data: Data
+                do { data = try ListSource.readFile(args[2]) } catch { return fail("\(args[2]): \(error)") }
+                let c = Connection()
+                guard case .snapshot(let s)? = c.send(.snapshot(flowLimit: 1)) else {
+                    return fail("no reply from informantd")
+                }
+                guard let list = s.config.settings.customFeeds.first(where: { $0.isImported && $0.name == args[1] })
+                else { return fail("no imported list is called \(args[1])") }
+                guard let resp = c.send(.extendList(id: list.id, text: FeedParser.read(data).text)) else {
+                    return fail("no reply from informantd")
                 }
                 return print(resp)
             case "request":
@@ -156,6 +182,11 @@
                 return printJSON(t)
             case .backup(let b):
                 return printJSON(b)
+            case .listText(let t):
+                Swift.print(t, terminator: "")
+                return 0
+            case .listMatches(let m):
+                return printJSON(m)
             }
         }
 
@@ -166,7 +197,7 @@
 
         private static func usage() -> Int32 {
             fail(
-                "usage: Informant --cli status | snapshot [n] | statistics [hours] | import[-allow] <file> [name] | request <json> | answer-prompt <match> <json> [s] | render <dir>"
+                "usage: Informant --cli status | snapshot [n] | statistics [hours] | import[-flag|-allow] <file> [name] | extend <list> <file> | log [hours] [csv] | request <json> | answer-prompt <match> <json> [s] | render <dir>"
             )
         }
 

@@ -143,7 +143,7 @@
         }
     }
 
-    /// The largest entries as labelled bars; the rest folds into one row.
+    /// The largest entries as labelled bars, and a button that shows the rest.
     private struct RankedBars: View {
         let title: String
         let rows: [StatsSummary.Row]

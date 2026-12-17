@@ -184,7 +184,7 @@ int inf_bpf_open_dns(const char *ifname, int *link_header_len, int *buffer_len) 
         return -1;
     }
 
-    // Pass only unfragmented UDP packets to or from port 53.
+    // Pass only UDP packets to or from port 53, without later fragments.
     struct bpf_insn insns[] = {
         BPF_STMT(BPF_LD + BPF_B + BPF_ABS, L),               // 0  A = first IP byte
         BPF_STMT(BPF_ALU + BPF_AND + BPF_K, 0xf0),           // 1  A = version << 4
@@ -192,7 +192,7 @@ int inf_bpf_open_dns(const char *ifname, int *link_header_len, int *buffer_len) 
         BPF_STMT(BPF_LD + BPF_B + BPF_ABS, L + 9),           // 3  protocol
         BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, 17, 0, 16),      // 4  UDP? else -> 21
         BPF_STMT(BPF_LD + BPF_H + BPF_ABS, L + 6),           // 5  flags/fragment offset
-        BPF_JUMP(BPF_JMP + BPF_JSET + BPF_K, 0x1fff, 14, 0), // 6 fragment -> 21
+        BPF_JUMP(BPF_JMP + BPF_JSET + BPF_K, 0x1fff, 14, 0), // 6 later fragment -> 21
         BPF_STMT(BPF_LDX + BPF_B + BPF_MSH, L),              // 7  X = IP header length
         BPF_STMT(BPF_LD + BPF_H + BPF_IND, L),               // 8  UDP source port
         BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, 53, 10, 0),      // 9  53 -> 20

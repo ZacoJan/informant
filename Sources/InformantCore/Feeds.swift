@@ -9,6 +9,11 @@ public enum FeedCatalog {
                 "Servers attackers use to control infected computers (Cobalt Strike and others), seen in the last 30 days."
         ),
         FeedSource(
+            id: "c2intel-domains", name: "C2IntelFeeds command domains",
+            url:
+                "https://raw.githubusercontent.com/drb-ra/C2IntelFeeds/master/feeds/domainC2s-30day-filter-abused.csv",
+            info: "Domain names used to control infected computers, seen in the last 30 days."),
+        FeedSource(
             id: "feodo", name: "abuse.ch Feodo Tracker",
             url: "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt",
             info: "Botnet command-and-control servers. CC0. Often nearly empty, because few of these botnets are left."),
@@ -51,20 +56,40 @@ public struct FeedParseResult: Equatable, Sendable {
     public var entries: [CIDR]
     /// Whole networks, by number. Their addresses are looked up separately.
     public var asns: [UInt32]
+    /// Each one covers its subdomains too.
+    public var domains: [String]
+    /// Notes and expiry dates, by entry as written in the saved list.
+    public var notes: [String: EntryNote] = [:]
     /// Lines, or for mixed text entries, that could not be used.
     public var rejected: Int
 
-    public init(entries: [CIDR] = [], asns: [UInt32] = [], rejected: Int = 0) {
+    public init(entries: [CIDR] = [], asns: [UInt32] = [], domains: [String] = [], rejected: Int = 0) {
         self.entries = entries
         self.asns = asns
+        self.domains = domains
         self.rejected = rejected
     }
 
-    public var count: Int { entries.count + asns.count }
+    public var count: Int { entries.count + asns.count + domains.count }
+
+    /// The same list without domains that a list must not block.
+    public func forBlocking() -> FeedParseResult {
+        var r = self
+        r.domains = domains.filter { !Domain.isShared($0) }
+        r.rejected += domains.count - r.domains.count
+        if !notes.isEmpty, r.domains.count != domains.count {
+            for d in Set(domains).subtracting(r.domains) { r.notes[d] = nil }
+        }
+        return r
+    }
 
     /// The plain format `FeedParser.parse` reads.
     public var text: String {
-        (entries.isEmpty ? "" : PFCompiler.tableFile(entries)) + asns.map { "AS\($0)\n" }.joined()
+        guard notes.isEmpty else {
+            return entryTexts.map { e in notes[e].map { "\(e) # \($0.comment)\n" } ?? e + "\n" }.joined()
+        }
+        return (entries.isEmpty ? "" : PFCompiler.tableFile(entries)) + asns.map { "AS\($0)\n" }.joined()
+            + domains.map { $0 + "\n" }.joined()
     }
 }
 
@@ -105,17 +130,24 @@ public struct FeedStatus: Hashable, Codable, Sendable {
     public var error: String?
     /// How many of the entries are whole networks (ASNs).
     public var networks: Int?
+    /// How many of them are domains.
+    public var domains: Int?
+    /// Entries left out because their last day is over.
+    public var expired: Int?
     /// For a network blocked by number: its name in the routing table.
     public var name: String?
 
     public init(
-        id: String, lastUpdated: Date?, entries: Int, error: String?, networks: Int? = nil, name: String? = nil
+        id: String, lastUpdated: Date?, entries: Int, error: String?, networks: Int? = nil, domains: Int? = nil,
+        expired: Int? = nil, name: String? = nil
     ) {
         self.id = id
         self.lastUpdated = lastUpdated
         self.entries = entries
         self.error = error
         self.networks = networks
+        self.domains = domains
+        self.expired = expired
         self.name = name
     }
 }

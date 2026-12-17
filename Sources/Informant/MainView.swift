@@ -2,23 +2,30 @@
     import InformantCore
     import SwiftUI
 
+    enum ConnectionFilter { case all, blocked, listed }
+
     enum MainTab: Hashable { case connections, map, statistics, rules, blocklists, settings }
 
     struct MainView: View {
-        @ObservedObject var client: DaemonClient
+        /// Not observed: every page observes it, and redrawing them all for each
+        /// connection would be slow and restart their timers.
+        let client: DaemonClient
         @ObservedObject var prefs: Preferences
         let geo: GeoNames
 
         var body: some View {
             VStack(spacing: 0) {
                 StatusBanner(client: client)
+                UpdateBanner(prefs: prefs)
                 if prefs.showWelcome { WelcomeCard(client: client) { prefs.showWelcome = false } }
                 TabView(selection: $prefs.tab) {
-                    ConnectionsView(client: client, geo: geo).tabItem { Text("Connections") }.tag(MainTab.connections)
+                    ConnectionsView(client: client, prefs: prefs, geo: geo).tabItem { Text("Connections") }.tag(
+                        MainTab.connections)
                     MapTab(client: client, prefs: prefs, geo: geo).tabItem { Text("Map") }.tag(MainTab.map)
                     StatisticsView(client: client, geo: geo).tabItem { Text("Statistics") }.tag(MainTab.statistics)
                     RulesView(client: client).tabItem { Text("Rules") }.tag(MainTab.rules)
-                    BlocklistsView(client: client, geo: geo).tabItem { Text("Blocklists") }.tag(MainTab.blocklists)
+                    BlocklistsView(client: client, geo: geo).tabItem { Text("Blocking & threat lists") }.tag(
+                        MainTab.blocklists)
                     SettingsView(client: client, prefs: prefs).tabItem { Text("Settings") }.tag(MainTab.settings)
                 }
                 .padding(8)
@@ -34,9 +41,12 @@
 
         var body: some View {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Informant is running").font(.headline)
+                HStack(spacing: 8) {
+                    Image(nsImage: HatIcon.image(width: 30))
+                    Text("Informant is running").font(.headline)
+                }
                 Text(
-                    "Nothing is blocked yet. You can open this window from the ◉ icon in the menu bar. Should Informant ask you when an app connects somewhere new? Expect a lot of questions on the first day. You can change this in Settings."
+                    "Nothing is blocked yet. You can open this window from the hat icon in the menu bar. Should Informant ask you when an app connects somewhere new? Expect a lot of questions on the first day. You can change this in Settings."
                 )
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
                 HStack {
@@ -82,16 +92,37 @@
         }
     }
 
+    struct UpdateBanner: View {
+        @ObservedObject var prefs: Preferences
+
+        var body: some View {
+            if let v = prefs.newVersion {
+                HStack {
+                    Text("Informant \(v) is available.").font(.callout)
+                    Spacer()
+                    Button("See what's new") { UpdateCheck.openPage() }
+                    Button("Skip this version") {
+                        prefs.skippedVersion = v
+                        prefs.newVersion = nil
+                    }
+                }
+                .padding(8).background(Color.accentColor.opacity(0.12))
+            }
+        }
+    }
+
     struct ConnectionsView: View {
         @ObservedObject var client: DaemonClient
+        @ObservedObject var prefs: Preferences
         let geo: GeoNames
         @ViewState private var filter = ""
-        @ViewState private var onlyBlocked = false
 
         private var rows: [FlowEvent] {
             let f = filter.lowercased()
+            let show = prefs.connectionFilter
             return client.flows.filter { e in
-                (!onlyBlocked || !e.verdict.allowed)
+                (show == .all || (show == .blocked && !e.verdict.allowed)
+                    || (show == .listed && e.verdict.threatList != nil))
                     && (f.isEmpty || e.app.displayName.lowercased().contains(f) || (e.hostname ?? "").contains(f)
                         || e.remote.description.contains(f) || (e.country ?? "").lowercased() == f)
             }
@@ -101,7 +132,12 @@
             VStack(alignment: .leading) {
                 HStack {
                     TextField("Filter by app, host, IP or country code", text: $filter)
-                    Toggle("Blocked only", isOn: $onlyBlocked)
+                    Picker("Show", selection: $prefs.connectionFilter) {
+                        Text("Everything").tag(ConnectionFilter.all)
+                        Text("Blocked").tag(ConnectionFilter.blocked)
+                        Text("On a threat list").tag(ConnectionFilter.listed)
+                    }
+                    .labelsHidden().frame(width: 150)
                     Text("\(rows.count) shown").font(.caption).foregroundColor(.secondary)
                 }
                 // The titles are part of the list, so they line up with it, and
@@ -123,7 +159,7 @@
             VStack(spacing: 0) {
                 columns(
                     dot: Color.clear, app: Text("App"), destination: Text("Destination"), country: Text("Country"),
-                    reason: Text("Why"), state: Text("Status")
+                    flag: EmptyView(), reason: Text("Why"), state: Text("Status")
                 )
                 .font(.headline).padding(.vertical, 6)
                 Divider()
@@ -142,7 +178,8 @@
                         .font(.caption).foregroundColor(.secondary)
                 },
                 country: Text(e.country.map { geo.name($0) } ?? "—").font(.caption),
-                reason: Text(e.verdict.reason.label).font(.caption).foregroundColor(.secondary),
+                flag: ThreatFlag(client: client, flow: e),
+                reason: Text(reason(e)).font(.caption).foregroundColor(.secondary),
                 state: Text(e.state.rawValue.capitalized).font(.caption)
             )
             .padding(.vertical, 4)
@@ -150,16 +187,26 @@
             .contextMenu { ConnectionMenu(client: client, flow: e) }
         }
 
+        private func reason(_ e: FlowEvent) -> String {
+            let names = client.config.settings.listNames
+            if e.verdict.allowed, let id = e.verdict.flaggedBy { return "Flagged: \(names[id] ?? id)" }
+            return e.verdict.reason.text(lists: names)
+        }
+
         /// One layout for the titles and every row.
-        private func columns<D: View, V: View>(
-            dot: D, app: Text, destination: V, country: Text, reason: Text, state: Text
+        private func columns<D: View, V: View, F: View>(
+            dot: D, app: Text, destination: V, country: Text, flag: F, reason: Text, state: Text
         ) -> some View {
             HStack(spacing: 8) {
                 dot.frame(width: 8, height: 8)
                 app.lineLimit(1).frame(width: 150, alignment: .leading)
                 destination.frame(maxWidth: .infinity, alignment: .leading)
                 country.lineLimit(1).frame(width: 120, alignment: .leading)
-                reason.lineLimit(1).frame(width: 170, alignment: .leading)
+                HStack(spacing: 4) {
+                    flag
+                    reason.lineLimit(1)
+                }
+                .frame(width: 190, alignment: .leading)
                 state.lineLimit(1).frame(width: 80, alignment: .leading)
             }
             .padding(.horizontal, 8)
@@ -210,9 +257,43 @@
         private func setCountries(_ s: Set<String>) { client.update { $0.blockedCountries = s.sorted() } }
     }
 
+    struct UpdateSettings: View {
+        @ObservedObject var prefs: Preferences
+        @ViewState private var answer: String?
+        @ViewState private var asking = false
+
+        var body: some View {
+            HStack {
+                Toggle("Tell me when a new version is out", isOn: $prefs.checksForUpdates)
+                Button("Check now", action: check).disabled(asking)
+                if let a = answer { Text(a).font(.caption).foregroundColor(.secondary) }
+            }
+            Text(
+                "Asks GitHub once a day for the newest version number. Nothing is installed by itself, and nothing about this Mac is sent."
+            )
+            .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+
+        private func check() {
+            asking = true
+            answer = nil
+            UpdateCheck.ask { result in
+                asking = false
+                switch result {
+                case .success(let v?):
+                    prefs.newVersion = v
+                    answer = "Version \(v) is available."
+                case .success(nil): answer = "You have the newest version, \(UpdateCheck.current)."
+                case .failure(let e): answer = (e as? ValidationError)?.description ?? e.localizedDescription
+                }
+            }
+        }
+    }
+
     struct SettingsView: View {
         @ObservedObject var client: DaemonClient
         @ObservedObject var prefs: Preferences
+        @ViewState private var advanced = false
 
         var body: some View {
             let s = client.config.settings
@@ -293,8 +374,24 @@
                                 get: { s.allowVPNInterfaces }, set: { v in client.update { $0.allowVPNInterfaces = v } }
                             ))
                     }
+                    group("Notifications and updates") {
+                        Toggle("Notify me when an app contacts a server on a threat list", isOn: $prefs.threatAlerts)
+                        if prefs.threatAlerts && prefs.notificationsOff {
+                            Text(
+                                "macOS is not showing them. Allow them in System Settings under Notifications, Informant."
+                            )
+                            .font(.caption).foregroundColor(.orange).fixedSize(horizontal: false, vertical: true)
+                        }
+                        UpdateSettings(prefs: prefs)
+                    }
                     group("Export and import") {
                         BackupView(client: client, prefs: prefs)
+                    }
+                    DisclosureGroup(isExpanded: $advanced) {
+                        LogExportView(history: client.history).padding(.top, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } label: {
+                        Text("Advanced").font(.headline)
                     }
                     group("Status") {
                         if let st = client.status {
@@ -307,7 +404,7 @@
                         HStack {
                             Button("Uninstall Informant…") { uninstall() }
                             Button("Clear history and statistics") {
-                                client.history.clear()
+                                client.clearHistory()
                                 client.send(.clearStatistics)
                             }
                             Text("Both stay on this Mac. History is kept for 7 days, statistics for 30.").font(.caption)

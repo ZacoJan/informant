@@ -8,7 +8,7 @@
 # What it does (and nothing else):
 #   /Applications/Informant.app                       menu bar app (root-owned)
 #   /Library/PrivilegedHelperTools/informant{d,-dns,-feeds}
-#   /Library/Application Support/Informant/           GeoIP DB, config, pinned app cdhash
+#   /Library/Application Support/Informant/           GeoIP DB, config, pinned app cdhash, uninstaller
 #   /Library/LaunchDaemons/com.informant.daemon.plist root daemon
 #   /Library/LaunchAgents/com.informant.app.plist     starts the app at login
 #   authorization right com.informant.daemon.modify   admin prompt for setting changes
@@ -36,17 +36,19 @@ done
 
 if [ -n "$ARCHIVE" ]; then
     [ -f "$ARCHIVE" ] || die "no such archive: $ARCHIVE"
+    # Check and unpack a copy that only root can change.
+    TMP="$(mktemp -d /tmp/informant-install.XXXXXXXX)"
+    trap 'rm -rf "$TMP"' EXIT
+    COPY="$TMP/$(basename "$ARCHIVE")"
+    cp "$ARCHIVE" "$COPY"
+    if [ -z "$SHA" ] && [ -f "$ARCHIVE.sha256" ]; then SHA="$(awk '{print $1; exit}' "$ARCHIVE.sha256")"; fi
     if [ -n "$SHA" ]; then
-        actual="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+        actual="$(shasum -a 256 "$COPY" | awk '{print $1}')"
         [ "$actual" = "$SHA" ] || die "checksum mismatch: expected $SHA, got $actual"
-    elif [ -f "$ARCHIVE.sha256" ]; then
-        (cd "$(dirname "$ARCHIVE")" && shasum -a 256 -c "$(basename "$ARCHIVE").sha256") || die "checksum mismatch"
     else
         echo "warning: no checksum given; pass --sha256 from the release page" >&2
     fi
-    TMP="$(mktemp -d)"
-    trap 'rm -rf "$TMP"' EXIT
-    tar -C "$TMP" -xzf "$ARCHIVE"
+    tar -C "$TMP" -xzf "$COPY"
     SRC="$(find "$TMP" -maxdepth 1 -type d -name 'informant-*' | head -1)"
     [ -n "$SRC" ] || die "archive layout not recognised"
 fi
@@ -117,7 +119,7 @@ fi
 cat <<EOF
 
 Informant is installed and running in fail-open mode (nothing is blocked
-until you decide). Look for the ◉ icon in the menu bar. The first time,
+until you decide). Look for the hat icon in the menu bar. The first time,
 Informant's window opens by itself.
 
 Recovery, if you ever need it:

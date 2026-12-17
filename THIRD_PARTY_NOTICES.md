@@ -5,8 +5,15 @@
 [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/).
 IP Geolocation by DB-IP. The file is redistributed unmodified.
 
+## DB-IP IP to City Lite
+`Resources/places.bin` is made from this database by [DB-IP](https://db-ip.com), licensed under
+[Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/).
+IP Geolocation by DB-IP. Changed: reduced to one place per 256 IPv4 addresses or IPv6 /40, with nearby
+towns merged (`scripts/make-places.py`).
+
 ## Natural Earth
-`Resources/world.bin` is derived from Natural Earth 1:110m and 1:50m Admin 0 – Countries
+`Resources/world.bin`, `world-detail.bin` and `states.bin` are derived from Natural Earth 1:110m and 1:50m
+Admin 0 – Countries and 1:10m Admin 1 – States and Provinces
 ([naturalearthdata.com](https://www.naturalearthdata.com)), which is in the public domain.
 
 ## Threat feeds (downloaded only if you enable them)

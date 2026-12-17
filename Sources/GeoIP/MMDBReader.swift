@@ -32,7 +32,9 @@ public final class MMDBReader {
         }
     }
 
-    private let buf: [UInt8]
+    /// Keeps `buf` alive.
+    private let file: MappedFile
+    private let buf: UnsafeRawBufferPointer
     public let nodeCount: Int
     public let recordSize: Int
     public let ipVersion: Int
@@ -43,11 +45,14 @@ public final class MMDBReader {
     private var countryCache: [Int: String] = [:]
 
     public convenience init(path: String) throws {
-        let data = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
-        try self.init(bytes: [UInt8](data))
+        try self.init(MappedFile(path: path))
     }
 
-    public init(bytes: [UInt8]) throws {
+    public convenience init(bytes: [UInt8]) throws { try self.init(MappedFile(copying: bytes)) }
+
+    private init(_ file: MappedFile) throws {
+        self.file = file
+        let bytes = file.bytes
         buf = bytes
         let marker: [UInt8] = [0xAB, 0xCD, 0xEF] + Array("MaxMind.com".utf8)
         let searchFrom = max(0, bytes.count - 128 * 1024)
@@ -196,7 +201,7 @@ public final class MMDBReader {
     // MARK: Data section decoder
 
     struct Decoder {
-        let buf: [UInt8]
+        let buf: UnsafeRawBufferPointer
         let sectionStart: Int
         var depth = 0
         /// Values left to decode. Pointers can make a small file expand
@@ -284,7 +289,7 @@ public final class MMDBReader {
             return buf[pos]
         }
 
-        func take(_ pos: inout Int, _ n: Int) throws -> ArraySlice<UInt8> {
+        func take(_ pos: inout Int, _ n: Int) throws -> Slice<UnsafeRawBufferPointer> {
             guard n >= 0, pos >= 0, pos + n <= buf.count else { throw MMDBError.corrupt("read past end") }
             defer { pos += n }
             return buf[pos..<pos + n]

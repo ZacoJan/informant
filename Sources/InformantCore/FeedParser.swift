@@ -1,8 +1,8 @@
 import Foundation
 
-/// Finds addresses, ranges and network numbers in lists. The input may come
-/// from anyone, so this works on raw bytes in a single pass: time grows with
-/// size alone, and nothing is copied but the short piece being looked at.
+/// Finds addresses, ranges, network numbers and domains in lists. The input may come
+/// from anyone, so this works on raw bytes, and the time it takes grows only
+/// in step with the size.
 public enum FeedParser {
     public static let maxNetworks = 2000
 
@@ -10,9 +10,10 @@ public enum FeedParser {
         !SpecialRanges.isTooBroad(c) && !SpecialRanges.reserved.overlaps(c)
     }
 
-    /// Parses a plain-text list: one address, prefix, "first-last" range or
-    /// "AS" number per line, with `#` or `;` comments. Reserved, private and
-    /// overly broad entries are dropped.
+    /// Parses a plain-text list: one address, prefix, "first-last" range, "AS"
+    /// number or domain per line, with `#` or `;` comments. Hosts files work too.
+    /// What follows "#" after an entry is kept as its note. Reserved, private
+    /// and overly broad entries are dropped.
     public static func parse(_ text: String, maxEntries: Int = FeedCatalog.maxEntries) -> FeedParseResult {
         withBytes(text) { parse($0, maxEntries: maxEntries) }
     }
@@ -41,7 +42,18 @@ public enum FeedParser {
         }
         if isPage(b) { return pageText(b).withUnsafeBufferPointer { extract($0, maxEntries: maxEntries) } }
         let plain = parse(b, maxEntries: maxEntries)
-        return plain.count > 0 ? plain : extract(b, maxEntries: maxEntries)
+        if !plain.entries.isEmpty || !plain.asns.isEmpty { return plain }
+        var found = extract(b, maxEntries: maxEntries)
+        // A list of domains, rather than a text with a few of them on lines of
+        // their own. Addresses may still be in another column.
+        if plain.domains.count > plain.rejected {
+            var out = Collector(maxEntries: maxEntries, found)
+            for d in plain.domains where !out.isFull { _ = out.add(domain: d) }
+            found = out.result
+            found.rejected = plain.rejected
+            found.notes = plain.notes
+        }
+        return found
     }
 
     // MARK: Collecting
@@ -50,26 +62,46 @@ public enum FeedParser {
         var result = FeedParseResult()
         var seen = Set<CIDR>()
         var networks = Set<UInt32>()
+        var domains = Set<String>()
         let maxEntries: Int
+        /// The note on the current line.
+        var note: EntryNote?
 
-        var isFull: Bool { result.entries.count >= maxEntries }
+        init(maxEntries: Int, _ start: FeedParseResult = FeedParseResult()) {
+            self.maxEntries = maxEntries
+            result = start
+            domains = Set(start.domains)
+        }
+
+        var isFull: Bool { result.entries.count + result.domains.count >= maxEntries }
 
         /// Returns false if the entry may not be used by a list.
         mutating func add(_ cidrs: [CIDR]) -> Bool {
             guard !cidrs.isEmpty, cidrs.allSatisfy(isUsable) else { return false }
-            for c in cidrs where !isFull && seen.insert(c).inserted { result.entries.append(c) }
+            for c in cidrs {
+                if !isFull, seen.insert(c).inserted { result.entries.append(c) }
+                if let n = note, seen.contains(c) { result.notes[FeedParseResult.text(of: c)] = n }
+            }
             return true
         }
 
         mutating func add(_ asn: UInt32) -> Bool {
             guard ASN.shared[asn] == nil else { return false }
             if networks.count < maxNetworks, networks.insert(asn).inserted { result.asns.append(asn) }
+            if let n = note, networks.contains(asn) { result.notes["AS\(asn)"] = n }
+            return true
+        }
+
+        mutating func add(domain raw: String) -> Bool {
+            guard let d = Domain.normalize(raw), Domain.isListable(d) else { return false }
+            if !isFull, domains.insert(d).inserted { result.domains.append(d) }
+            if let n = note, domains.contains(d) { result.notes[d] = n }
             return true
         }
     }
 
-    /// Longer than any entry: two full IPv6 addresses and a dash.
-    private static let maxToken = 96
+    /// The longest entry is a domain.
+    private static let maxToken = 253
 
     private static func isNewline(_ c: UInt8) -> Bool { (0x0a...0x0d).contains(c) }
 
@@ -104,8 +136,12 @@ public enum FeedParser {
             let start = i
             while i < b.count, !isGap(b[i]), !isNewline(b[i]), b[i] != 0x23, b[i] != 0x3b { i += 1 }
             let word = b[start..<i]
+            let rest = i
             while i < b.count, !isNewline(b[i]) { i += 1 }
             guard !word.isEmpty else { continue }
+            out.note = b[rest..<i].firstIndex(of: 0x23).flatMap {
+                EntryNote(note: String(decoding: b[($0 + 1)..<min(i, $0 + 1000)], as: UTF8.self))
+            }
             var used = false
             if word.count <= maxToken {
                 if looksLikeAddress(word) {
@@ -113,10 +149,51 @@ public enum FeedParser {
                 } else if looksLikeNumber(word), let n = ASN.parsePrefixed(Substring(decoding: word, as: UTF8.self)) {
                     used = out.add(n)
                 }
+                if !used { used = domains(word, rest: b[rest..<i], into: &out) }
             }
             if !used { out.result.rejected += 1 }
         }
         return out.result
+    }
+
+    /// Reads a line that starts with a domain, or a line of a hosts file.
+    private static func domains(_ word: Slice<Bytes>, rest: Slice<Bytes>, into out: inout Collector) -> Bool {
+        if ["0.0.0.0", "127.0.0.1", "::", "::1"].contains(where: { word.elementsEqual($0.utf8) }) {
+            var used = false
+            for name in rest.prefix(while: { $0 != 0x23 }).split(whereSeparator: { $0 == 0x20 || $0 == 0x09 })
+            where name.count <= maxToken {
+                if out.add(domain: String(decoding: name, as: UTF8.self)) { used = true }
+            }
+            return used
+        }
+        // "Example.com is a website" is a sentence, not an entry.
+        if let next = rest.first(where: { $0 != 0x20 }), ![0x09, 0x2c, 0x23, 0x3b].contains(next) { return false }
+        guard let d = domain(in: String(decoding: word, as: UTF8.self)) else { return false }
+        return out.add(domain: d)
+    }
+
+    /// The domain in one entry: alone, quoted, as *.evil.example, in the form
+    /// ad blockers use, with a port, or as a link. A link to one page counts only
+    /// if it is defanged: otherwise the whole site would be blocked for it.
+    private static func domain(in entry: String) -> String? {
+        var s = entry[...]
+        if s.count > 2, let q = s.first, q == "\"" || q == "'", s.last == q { s = s.dropFirst().dropLast() }
+        if s.hasPrefix("||"), s.hasSuffix("^") { s = s.dropFirst(2).dropLast() }
+        let defanged = s.contains("[.]") || s.lowercased().hasPrefix("hxxp")
+        if defanged { s = s.replacingOccurrences(of: "[.]", with: ".").replacingOccurrences(of: "[:]", with: ":")[...] }
+        if let scheme = s.range(of: "://") {
+            s = s[scheme.upperBound...]
+            if let slash = s.firstIndex(of: "/") {
+                guard defanged || s.index(after: slash) == s.endIndex else { return nil }
+                s = s[..<slash]
+            }
+        }
+        if s.hasPrefix("*.") { s = s.dropFirst(2) } else if s.hasPrefix(".") { s = s.dropFirst() }
+        if let colon = s.firstIndex(of: ":") {
+            guard UInt16(s[s.index(after: colon)...]) != nil else { return nil }
+            s = s[..<colon]
+        }
+        return String(s)
     }
 
     // MARK: Everything else
@@ -129,8 +206,9 @@ public enum FeedParser {
     }
 
     /// Finds the addresses and network numbers in any common format: JSON,
-    /// quoted CSV, STIX, or defanged text such as 1.2.3[.]4. Domains and file
-    /// hashes are not used.
+    /// quoted CSV, STIX, or defanged text such as 1.2.3[.]4. File hashes are not
+    /// used. Texts are full of harmless domains, so one counts only if it is
+    /// written as evil[.]example or hxxp://, or marked as a domain in its record.
     private static func extract(_ b: Bytes, maxEntries: Int) -> FeedParseResult {
         var out = Collector(maxEntries: maxEntries)
         var token = [UInt8]()
@@ -138,9 +216,22 @@ public enum FeedParser {
         var i = 0
         var lineStart = true
         var afterASNKey = false
+        var afterDomainKey = false
+        // What was found in the current CSV line or JSON object.
+        var record = (name: String?.none, isDomain: false)
+        let isJSON = b.first { $0 > 0x20 && $0 < 0x80 }.map { $0 == 0x7b || $0 == 0x5b } ?? false
+        var depth = 0
+        func endRecord() {
+            if record.isDomain, let d = record.name, !out.add(domain: d) { out.result.rejected += 1 }
+            record = (nil, false)
+        }
+        /// The last character before the current one that is not a space.
+        var before: UInt8 = 0x0a
         while i < b.count, !out.isFull {
             let c = b[i]
             if isNewline(c) {
+                if depth == 0 { endRecord() }
+                before = c
                 lineStart = true
                 afterASNKey = false
                 i += 1
@@ -156,11 +247,13 @@ public enum FeedParser {
             var tooLong = false
             var inURL = false
             var pastHost = false
+            var defanged = false
             while i < b.count {
                 var c = b[i]
                 // "[.]" and "[:]" are how reports write addresses so nobody clicks them.
                 if c == 0x5b, i + 2 < b.count, b[i + 2] == 0x5d, b[i + 1] == 0x2e || b[i + 1] == 0x3a {
                     c = b[i + 1]
+                    if c == 0x2e { defanged = true }
                     i += 2
                 } else if !isTokenByte(c) {
                     break
@@ -172,6 +265,7 @@ public enum FeedParser {
                         // Only the host of a link is of interest.
                         inURL = true
                         tooLong = false
+                        if token.starts(with: [0x68, 0x78, 0x78, 0x70]) { defanged = true }
                         token.removeAll(keepingCapacity: true)
                         continue
                     }
@@ -184,14 +278,39 @@ public enum FeedParser {
                 }
             }
             if token.isEmpty {
-                if i < b.count, !isTokenByte(b[i]), !isNewline(b[i]) { i += 1 }
+                if i < b.count, !isTokenByte(b[i]), !isNewline(b[i]) {
+                    if isJSON, b[i] == 0x7b || b[i] == 0x7d {
+                        endRecord()
+                        depth = max(0, depth + (b[i] == 0x7b ? 1 : -1))
+                    }
+                    if b[i] != 0x20 { before = b[i] }
+                    i += 1
+                }
                 continue
             }
+            let previous = before
+            before = token.last!
             guard !tooLong else { continue }
             let word = trimmed(token)
             guard !word.isEmpty else { continue }
+            let follows = afterDomainKey
+            afterDomainKey = false
             if looksLikeAddress(word) {
-                if let c = addresses(String(decoding: word, as: UTF8.self)), !out.add(c) { out.result.rejected += 1 }
+                if let c = addresses(String(decoding: word, as: UTF8.self)) {
+                    if !out.add(c) { out.result.rejected += 1 }
+                    afterASNKey = false
+                    continue
+                }
+            }
+            // An "@" before it makes it somebody's mail address.
+            if word.contains(0x2e), previous != 0x40 {
+                if defanged || (follows && !inURL) {
+                    let host = word.prefix { $0 != 0x3a && $0 != 0x2f }
+                    if !out.add(domain: String(decoding: host, as: UTF8.self)) { out.result.rejected += 1 }
+                } else if record.name == nil, !inURL, isField(after: previous, b, i) {
+                    let name = String(decoding: word, as: UTF8.self)
+                    if Domain.normalize(name).map(Domain.isListable) == true { record.name = name }
+                }
                 afterASNKey = false
             } else if looksLikeNumber(word) || afterASNKey {
                 let s = String(decoding: word, as: UTF8.self)
@@ -203,8 +322,30 @@ public enum FeedParser {
                 let key = String(decoding: word, as: UTF8.self).lowercased()
                 afterASNKey = key == "asn" || key == "as_number" || key == "as-number"
             }
+            if (4...17).contains(word.count) {
+                switch String(decoding: word, as: UTF8.self).lowercased() {
+                case "domain-name:value": afterDomainKey = true
+                case "domain", "hostname", "fqdn", "domain-name":
+                    if isField(after: previous, b, i) { record.isDomain = true }
+                default: break
+                }
+            }
         }
+        endRecord()
         return out.result
+    }
+
+    /// Whether the word that ends at `end` is a whole CSV field or JSON value, not a key.
+    private static func isField(after previous: UInt8, _ b: Bytes, _ end: Int) -> Bool {
+        func isQuote(_ c: UInt8) -> Bool { c == 0x22 || c == 0x27 }
+        guard isQuote(previous) || isNewline(previous) || previous == 0x2c || previous == 0x09 else { return false }
+        var i = end
+        if isQuote(previous) {
+            guard i < b.count, isQuote(b[i]) else { return false }
+            i += 1
+        }
+        while i < b.count, b[i] == 0x20 { i += 1 }
+        return i == b.count || isNewline(b[i]) || [0x2c, 0x09, 0x5d, 0x7d].contains(b[i])
     }
 
     /// Without punctuation around it, but keeping "::" at either end.

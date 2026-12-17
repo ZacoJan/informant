@@ -4,12 +4,14 @@
     import WorldMap
 
     /// Live traffic, drawn over the map. It is a view of its own so that the
-    /// map below is not redrawn for every frame, and it only runs while the
-    /// map is on screen and data is moving.
+    /// map below is not redrawn for every frame. Frames are drawn only while
+    /// the map is on screen and data is moving.
     final class TrafficOverlay: NSView {
         weak var host: WorldMapNSView?
         var colors = MapColors()
         var home: (lon: Double, lat: Double)?
+        /// Finds an address on the map.
+        var locate: ((String, PlaceTraffic) -> MapPlace?)?
         var fetch: ((@escaping ([String: PlaceTraffic]) -> Void) -> Void)?
         /// Sample arrows for `--cli render`.
         var previewLanes: [LiveLanes.Lane]?
@@ -80,7 +82,7 @@
             guard onScreen, home != nil else { return }
             fetch? { [weak self] totals in
                 guard let self = self, self.enabled, self.pollTimer != nil else { return }
-                self.lanes.update(totals, now: self.now)
+                self.lanes.update(totals, now: self.now) { self.locate?($0, $1) }
                 self.startFrames()
             }
         }
@@ -105,8 +107,7 @@
         }
 
         override func draw(_ dirtyRect: NSRect) {
-            guard enabled, let ctx = NSGraphicsContext.current?.cgContext, let host = host, let map = host.map,
-                let home = home
+            guard enabled, let ctx = NSGraphicsContext.current?.cgContext, let host = host, let home = home
             else { return }
             let r = host.mapRect()
             let w = Double(r.width), h = Double(r.height)
@@ -117,15 +118,17 @@
             let here = place(home.lon, home.lat)
 
             ctx.saveGState()
-            ctx.clip(to: r)
+            ctx.clip(to: r.intersection(bounds))
             ctx.translateBy(x: r.minX, y: r.minY)
             for lane in previewLanes ?? lanes.frame(now: now) {
-                guard let c = map.country(lane.key.country) else { continue }
-                let there = place(c.labelLon, c.labelLat)
+                let there = place(lane.key.place.lon, lane.key.place.lat)
                 let inbound = lane.key.direction == .inbound
                 let arrow = TrafficArrow(
-                    from: inbound ? there : here, to: inbound ? here : there, mapWidth: w, mapHeight: h)
-                let color = colors.color(lane.key.direction, country: lane.key.country).nsColor
+                    from: inbound ? there : here, to: inbound ? here : there, mapWidth: w, mapHeight: h,
+                    unit: min(w, Double(bounds.width)))
+                let color =
+                    (lane.key.blocked
+                    ? MapColors.blocked : colors.color(lane.key.direction, country: lane.key.place.country)).nsColor
                 for shift in arrow.shifts {
                     ctx.saveGState()
                     ctx.translateBy(x: CGFloat(shift), y: 0)

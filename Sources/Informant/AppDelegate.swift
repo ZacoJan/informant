@@ -1,6 +1,7 @@
 #if os(macOS)
     import AppKit
     import Combine
+    import GeoIP
     import InformantCore
     import SwiftUI
     import WorldMap
@@ -27,18 +28,21 @@
         private var popoverSize: AnyCancellable?
         private var popoverClosed = 0.0
         private var cancellables = Set<AnyCancellable>()
+        private var notifier: Notifier?
+        private var updates: UpdateCheck?
+        private var threatAlerts = ThreatAlerts()
 
         func applicationDidFinishLaunching(_ notification: Notification) {
             prefs.applyTheme()
             statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            statusItem.button?.title = "◉"
-            statusItem.button?.toolTip = "Informant: click for the map, right-click for options"
+            updateIcon(client.config)
             statusItem.button?.target = self
             statusItem.button?.action = #selector(iconClicked)
             statusItem.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
 
             client.onPrompt = { [weak self] p in self?.enqueuePrompt(p) }
             client.onPromptResolved = { [weak self] id in self?.promptResolved(id) }
+            startNotifications()
             client.$status.receive(on: RunLoop.main).sink { [weak self] s in self?.statusChanged(s) }.store(
                 in: &cancellables)
             client.$config.receive(on: RunLoop.main).sink { [weak self] c in
@@ -51,6 +55,41 @@
             client.connect()
             if CommandLine.arguments.contains("--show-window") { openWindow() }
         }
+
+        // MARK: Notifications
+
+        private func startNotifications() {
+            notifier = Notifier(prefs: prefs) { [weak self] subject in
+                switch subject {
+                case .update: UpdateCheck.openPage()
+                case .threat:
+                    self?.prefs.connectionFilter = .listed
+                    self?.prefs.tab = .connections
+                    self?.openWindow()
+                }
+            }
+            client.onFlows = { [weak self] flows, lists in
+                guard let self = self, self.prefs.threatAlerts else { return }
+                for a in self.threatAlerts.check(flows, lists: lists) {
+                    self.notifier?.show(.threat, title: a.title, body: a.body)
+                }
+            }
+            client.onPastContacts = { [weak self] list, contacts in
+                guard let self = self, self.prefs.threatAlerts else { return }
+                let name = self.client.config.settings.listNames[list] ?? list
+                let apps = Array(Set(contacts.map(\.app))).sorted()
+                self.notifier?.show(
+                    .threat, title: "Earlier connections to \"\(name)\"",
+                    body: apps.prefix(3).joined(separator: ", ") + (apps.count > 3 ? " and others" : "")
+                        + " connected to servers on this list in the last 7 days. See Blocking & threat lists.")
+            }
+            updates = UpdateCheck(prefs: prefs) { [weak self] v in
+                self?.notifier?.show(
+                    .update, title: "Informant \(v) is available", body: "Click to see what is new and how to update.")
+            }
+        }
+
+        @objc private func openUpdatePage() { UpdateCheck.openPage() }
 
         // MARK: Menu bar
 
@@ -120,6 +159,10 @@
         func optionsMenu() -> NSMenu {
             let menu = NSMenu()
             let c = client.config
+            if let v = prefs.newVersion {
+                menu.addItem(item("Informant \(v) is available…", #selector(openUpdatePage)))
+                menu.addItem(.separator())
+            }
             menu.addItem(item("Open Informant…", #selector(openWindow), key: "o"))
             menu.addItem(item("Settings…", #selector(openSettings), key: ","))
             menu.addItem(.separator())
@@ -152,7 +195,12 @@
         }
 
         private func updateIcon(_ c: Config) {
-            statusItem?.button?.title = c.panic ? "◌" : (c.settings.enforcement == .failClosed ? "◆" : "◉")
+            let closed = c.settings.enforcement == .failClosed
+            statusItem?.button?.image = HatIcon.image(c.panic ? .outline : closed ? .solid : .normal)
+            statusItem?.button?.toolTip =
+                (c.panic
+                    ? "Informant: panic mode, nothing is filtered." : closed ? "Informant: fail-closed." : "Informant.")
+                + " Click for the map, right-click for options."
         }
 
         @objc private func openSettings() {
@@ -315,18 +363,31 @@
         }
     }
 
-    /// Country names and map shapes from the bundled Natural Earth data.
+    /// Country names, map shapes and the places of addresses, from the bundled
+    /// Natural Earth and DB-IP data.
     final class GeoNames {
         let map: WorldMap?
+        private let places: PlaceTable?
+        /// Places already looked up. Main thread only.
+        private var known: [IPAddress: MapPlace] = [:]
+
+        /// Nil if the files are missing or damaged.
+        private(set) lazy var detail: MapDetail? = {
+            guard let d = GeoNames.resource("world-detail"), let s = GeoNames.resource("states"),
+                let map = try? WorldMap(data: d), let states = try? StateMap(data: s)
+            else { return nil }
+            return MapDetail(map, states)
+        }()
 
         init() {
-            if let url = Bundle.main.url(forResource: "world", withExtension: "bin"),
-                let data = try? Data(contentsOf: url)
-            {
-                map = try? WorldMap(data: data)
-            } else {
-                map = nil
+            map = GeoNames.resource("world").flatMap { try? WorldMap(data: $0) }
+            places = Bundle.main.url(forResource: "places", withExtension: "bin").flatMap {
+                try? PlaceTable(path: $0.path)
             }
+        }
+
+        private static func resource(_ name: String) -> Data? {
+            Bundle.main.url(forResource: name, withExtension: "bin").flatMap { try? Data(contentsOf: $0) }
         }
 
         func name(_ code: String) -> String {
@@ -336,5 +397,24 @@
         var allCodes: [String] {
             (map?.countries.map(\.code) ?? []).sorted { name($0) < name($1) }
         }
+
+        /// The town of an address, or the middle of the country if only that is
+        /// known. Safe on any thread.
+        func locate(_ ip: IPAddress, country: String) -> MapPlace? {
+            // The country decides what is blocked, so the map must not show another one.
+            if let p = places?.place(ip), p.country == country { return p }
+            return map?.country(country).map { MapPlace(country: country, lon: $0.labelLon, lat: $0.labelLat) }
+        }
+
+        /// The same, but remembers the answer. Main thread only.
+        func place(_ ip: IPAddress, country: String) -> MapPlace? {
+            if let p = known[ip], p.country == country { return p }
+            if known.count > 20_000 { known.removeAll() }
+            let p = locate(ip, country: country)
+            known[ip] = p
+            return p
+        }
+
+        func place(of e: FlowEvent) -> MapPlace? { e.country.flatMap { place(e.remote, country: $0) } }
     }
 #endif

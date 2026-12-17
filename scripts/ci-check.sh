@@ -61,6 +61,18 @@ EOF
     wait_for 20 "daemon answers after restart" cli status
 }
 
+# A failed check must not leave rules, modes or a stopped daemon to the next one.
+clean_up_after_failure() {
+    local status=$?
+    trap - EXIT
+    [ "$status" -ne 0 ] && [ -d "$SUPPORT" ] || exit "$status"
+    [ ! -f /tmp/trusted-clients.bak ] || sudo mv /tmp/trusted-clients.bak "$SUPPORT/trusted-clients.json"
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.informant.daemon.plist 2>/dev/null || true
+    (write_config failOpen '[]') || echo "note: could not reset the daemon"
+    exit "$status"
+}
+[ "$1" = uninstall ] || trap clean_up_after_failure EXIT
+
 case "$1" in
 running)
     wait_for 20 "daemon answers" cli status
@@ -178,7 +190,7 @@ apps)
     app_rules() { sudo pfctl -a "$ANCHOR/apps" -s rules 2>/dev/null; }
     say "deny everything for curl cuts a running download, and only curl"
     rm -f /tmp/cut.bin
-    curl -sN --limit-rate 20k -o /tmp/cut.bin -m 40 "https://speed.cloudflare.com/__down?bytes=5000000" &
+    curl -sN --limit-rate 1M -o /tmp/cut.bin -m 60 "https://speed.cloudflare.com/__down?bytes=90000000" &
     cpid=$!
     size() { stat -f %z /tmp/cut.bin 2>/dev/null || echo 0; }
     started() { [ "$(size)" -gt 0 ]; }
@@ -188,17 +200,18 @@ apps)
     wait_for 5 "a rule for curl's connection" cut_off
     app_rules
     sudo pfctl -a "$ANCHOR" -s rules | grep -q 'anchor "apps"' || die "app rules are not evaluated"
-    # What had already arrived may still be written, at 20 KB/s.
-    sleep 5; before="$(size)"; sleep 5; after="$(size)"
+    # What had already arrived is still written: up to 4 MB, at 1 MB/s.
+    sleep 10; before="$(size)"; sleep 5; after="$(size)"
     echo "received: $before, 5 s later: $after"
+    sudo pfctl -a "$ANCHOR/apps" -v -s rules 2>/dev/null
     [ "$after" -eq "$before" ] || die "curl still downloads"
     kill "$cpid" 2>/dev/null || true
     other_app "$TARGET" || die "another app is blocked too"
     say "new connections are cut once they last, very short ones can win the race"
+    # Larger than any socket buffer, so it cannot arrive before the cut.
+    long_download() { curl -s --limit-rate 5M -o /dev/null -m 10 "https://speed.cloudflare.com/__down?bytes=20000000"; }
     for _ in 1 2 3 4 5; do
-        if curl -s --limit-rate 20k -o /dev/null -m 8 "https://speed.cloudflare.com/__down?bytes=100000"; then
-            die "a 5 second download got through"
-        fi
+        if long_download; then die "a 4 second download got through"; fi
     done
     # For information: pf learns of a connection only after it has started (see README).
     for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -207,11 +220,10 @@ apps)
     say "one allowed address still works"
     allow="$(app_rule allow "{\"network\":{\"_0\":\"$TARGET/32\"}}")"
     reachable "$TARGET" || die "allowed address unreachable"
-    if curl -s --limit-rate 20k -o /dev/null -m 8 "https://speed.cloudflare.com/__down?bytes=100000"; then
-        die "curl reached an address that is not allowed"
-    fi
+    if long_download; then die "curl reached an address that is not allowed"; fi
     unrule "$allow"; unrule "$deny"
     wait_for 10 "curl works again" reachable example.com
+    long_download || die "the same download does not work without the rule"
     [ -z "$(app_rules | grep 'port = ')" ] || die "app rules left behind"
     if cli request '{"addRule":{"_0":{"id":"11111111-2222-3333-4444-5555555555AB","action":"block","target":{"any":{}},"appIdentity":"apple:com.apple.mDNSResponder","created":0}}}'; then
         die "the DNS service could be cut off"
@@ -292,11 +304,39 @@ feeds)
     cli import /tmp/informant-list.txt "CI list"
     imported() { sudo pfctl -a "$ANCHOR" -t inf_feeds -T show 2>/dev/null | grep -q "45.9.148.7"; }
     wait_for 20 "imported list loaded into pf" imported
+    echo 45.9.148.9 > /tmp/informant-more.txt
+    cli extend "CI list" /tmp/informant-more.txt
+    extended() { sudo pfctl -a "$ANCHOR" -t inf_feeds -T show 2>/dev/null | grep -q "45.9.148.9"; }
+    wait_for 20 "added address loaded into pf" extended
     cli import-allow /tmp/informant-list.txt "CI allow list"
     allowed() { sudo pfctl -a "$ANCHOR" -t inf_allowlists -T show 2>/dev/null | grep -q "45.9.148.7"; }
     wait_for 20 "allow list loaded into pf" allowed
     settings '{"enabledFeeds":[],"customFeeds":[]}'
-    echo "ok: networks by number and imported lists"
+    say "a domain on a list"
+    sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder || true
+    reachable example.net || die "example.net unreachable before test"
+    printf 'example.net\ngithub.com\n' > /tmp/informant-domains.txt
+    cli import /tmp/informant-domains.txt "CI domains"
+    sleep 1; sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder || true
+    reachable example.net || true # the first lookup teaches the address
+    sleep 1
+    sudo pfctl -a "$ANCHOR" -t inf_feednames -T show
+    if reachable example.net; then die "example.net reachable while its domain is listed"; fi
+    reachable github.com || die "a list blocked a shared service"
+    say "an entry that has expired"
+    printf '45.9.148.21 # until 2020-01-01 old\n45.9.148.23 # until 2099-01-01 new\n' > /tmp/informant-more.txt
+    cli extend "CI domains" /tmp/informant-more.txt
+    current() { sudo pfctl -a "$ANCHOR" -t inf_feeds -T show 2>/dev/null | grep -q "45.9.148.23"; }
+    wait_for 20 "the current entry loaded into pf" current
+    if sudo pfctl -a "$ANCHOR" -t inf_feeds -T show | grep -q "45.9.148.21"; then die "an expired entry is blocked"; fi
+    say "the same list, only flagging"
+    list_id="$(json 's["config"]["settings"]["customFeeds"][0]["id"]')"
+    settings "{\"flagOnlyLists\":[\"$list_id\"]}"
+    wait_for 10 "example.net reachable when only flagged" reachable example.net
+    flagged() { json '[f for f in s["flows"] if f["verdict"].get("flaggedBy")][-1]["verdict"]' 4096; }
+    wait_for 10 "the connection is flagged" flagged
+    settings '{"enabledFeeds":[],"customFeeds":[],"flagOnlyLists":[]}'
+    echo "ok: networks by number, imported lists and listed domains"
     ;;
 
 block)
@@ -664,8 +704,8 @@ gui-interact)
     bars="$(ui 'count menu bars')"
     MB="menu bar item 1 of menu bar $bars"
     echo "menu bars: $bars"
-    # Clicks a button in any of the app's windows.
-    click_button() { # title: a top-level button in any window (alerts)
+    # Clicks a top-level button in any of the app's windows, such as an alert.
+    click_button() { # title
         for _ in 1 2 3 4 5 6 7 8 9 10; do
             n="$(ui 'count windows')"
             for i in $(seq 1 "$n"); do

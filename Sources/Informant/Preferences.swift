@@ -7,8 +7,8 @@
     /// only with Xcode, so this keeps the Command Line Tools enough to build.
     typealias ViewState<Value> = SwiftUI.State<Value>
 
-    /// How the app looks to this user. Kept in the user's own preferences: the
-    /// daemon has no part in it, so changes need no admin approval.
+    /// This user's choices for the app: its looks, notifications and update checks.
+    /// The daemon has no part in them, so changes need no admin approval.
     final class Preferences: ObservableObject {
         @Published var theme = AppTheme.system {
             didSet {
@@ -31,8 +31,26 @@
             didSet { store?.set(popoverConnections, forKey: "popoverConnections") }
         }
 
+        /// A notification when an app contacts a server on a threat list.
+        @Published var threatAlerts = true { didSet { store?.set(threatAlerts, forKey: "threatAlerts") } }
+        /// macOS does not let Informant show notifications. Not saved.
+        @Published var notificationsOff = false
+
+        @Published var checksForUpdates = true {
+            didSet {
+                store?.set(checksForUpdates, forKey: "checksForUpdates")
+                if !checksForUpdates { newVersion = nil }
+            }
+        }
+        /// A release newer than this one. Not saved.
+        @Published var newVersion: String?
+        var skippedVersion: String? { didSet { store?.set(skippedVersion, forKey: "skippedVersion") } }
+        var lastUpdateCheck: Date? { didSet { store?.set(lastUpdateCheck, forKey: "lastUpdateCheck") } }
+
         /// The page shown in the window. Not saved.
         @Published var tab = MainTab.connections
+        /// Which connections that page lists. Not saved.
+        @Published var connectionFilter = ConnectionFilter.all
 
         private let store: UserDefaults?
 
@@ -44,10 +62,16 @@
             if let t = s.string(forKey: "theme").flatMap({ AppTheme(rawValue: $0) }) { theme = t }
             if let d = s.data(forKey: "mapColors"), let c = try? JSONDecoder().decode(MapColors.self, from: d) {
                 mapColors = c
+                if !s.bool(forKey: "newMapColors") { mapColors.updateOldDefaults() }
             }
+            s.set(true, forKey: "newMapColors")
             if s.object(forKey: "liveTraffic") != nil { liveTraffic = s.bool(forKey: "liveTraffic") }
             homeCountry = s.string(forKey: "homeCountry")
             popoverConnections = s.bool(forKey: "popoverConnections")
+            if s.object(forKey: "threatAlerts") != nil { threatAlerts = s.bool(forKey: "threatAlerts") }
+            if s.object(forKey: "checksForUpdates") != nil { checksForUpdates = s.bool(forKey: "checksForUpdates") }
+            skippedVersion = s.string(forKey: "skippedVersion")
+            lastUpdateCheck = s.object(forKey: "lastUpdateCheck") as? Date
         }
 
         /// True the first time it is called for this user.
@@ -65,7 +89,7 @@
             }
         }
 
-        /// Where arrows start and end on this side.
+        /// This Mac's position on the map, where arrows start or end.
         func home(_ geo: GeoNames) -> (lon: Double, lat: Double)? {
             if homeCountry == nil, let p = Preferences.timeZonePlace { return p }
             guard let code = homeCountry ?? Locale.current.regionCode, let c = geo.map?.country(code) else {

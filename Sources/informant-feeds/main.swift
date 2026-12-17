@@ -208,7 +208,9 @@
         out = ASNRanges.text(found)
         count = ASNRanges.parse(out)?.values.reduce(0) { $0 + $1.cidrs.count } ?? -1
     } else {
-        let parsed = FeedParser.read(delegate.data)
+        var parsed = FeedParser.read(delegate.data)
+        // Only the user's own lists keep notes. Here they can be most of the file.
+        parsed.notes = [:]
         out = parsed.text
         count = parsed.count
     }

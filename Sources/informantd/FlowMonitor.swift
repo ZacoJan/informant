@@ -66,7 +66,7 @@
         }
 
         func start() {
-            // Set in the launchd plist to test the fallback.
+            // CI sets this to test the fallback.
             let forceLibproc = ProcessInfo.processInfo.environment["INFORMANT_MONITOR"] == "libproc"
             if !forceLibproc, startNStat() {
                 backend = "NetworkStatistics"
@@ -99,9 +99,10 @@
             return rc == 0
         }
 
+        private var checks = 0
+
         /// Falls back to polling if NetworkStatistics reports nothing while
         /// libproc sees sockets (the private API may have changed).
-        private var checks = 0
         private func verifyNStat() {
             checks += 1
             guard checks == 8, nstatEvents == 0 else { return }

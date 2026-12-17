@@ -25,7 +25,7 @@ public enum ListSource {
                         (0x61...0x7a).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2d || $0 == 0x5f
                     }
             }),
-            !["localhost", "local", "internal", "lan", "home", "intranet", "private", "corp", "arpa"].contains(top)
+            !Domain.localNames.contains(String(top))
         else { throw notPublic }
         return u
     }

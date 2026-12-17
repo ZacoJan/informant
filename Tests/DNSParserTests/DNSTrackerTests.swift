@@ -1,4 +1,4 @@
-import DNSParser
+@testable import DNSParser
 import Foundation
 import InformantCore
 import XCTest
@@ -203,6 +203,18 @@ final class DNSTrackerTests: XCTestCase {
                 response(id: 5, "slow.test", [a("slow.test", [192, 0, 2, 7])]),
                 from: "10.0.0.1", 53, to: "10.0.0.2", 40000), now: now.addingTimeInterval(11))
         XCTAssertTrue(late.isEmpty)
+    }
+
+    func testAFloodOfQueriesStaysSmallAndFast() {
+        var t = DNSQueryTracker()
+        let now = Date(), start = Date()
+        for i in 0..<30_000 {
+            let d = datagram(query(id: i & 0xffff, "a.co"), from: "10.0.0.\(i % 200 + 1)", 5000, to: "8.8.8.8", 53)
+            XCTAssertTrue(t.process(d, now: now).isEmpty)
+        }
+        XCTAssertLessThanOrEqual(t.count, t.capacity)
+        XCTAssertLessThanOrEqual(t.remembered, t.capacity * 3)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
     }
 
     func testExpiryAndCapacity() {

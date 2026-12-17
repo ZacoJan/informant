@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbfcfe"/><stop offset="1" stop-color="#c9d2e3"/>
+    </linearGradient>
+    <linearGradient id="felt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a3f4b"/><stop offset="1" stop-color="#0d0f14"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#back)"/>
+  <g transform="translate(512 512) scale(0.78) translate(-512 -512)">
+    <!-- The same three shapes as HatIcon.swift. -->
+    <path fill="url(#felt)" d="M262 566 C270 430 290 310 340 256 C384 210 454 244 512 280 C570 244 640 210 684 256 C734 310 754 430 762 566 C610 612 414 612 262 566 Z"/>
+    <path fill="#2f7de1" d="M262 566 C414 612 610 612 762 566 L768 656 C610 704 414 704 256 656 Z"/>
+    <path fill="url(#felt)" d="M256 656 C414 704 610 704 768 656 C836 640 900 628 944 636 C968 641 966 664 946 676 C830 748 680 782 512 782 C344 782 194 748 78 676 C58 664 56 641 80 636 C124 628 188 640 256 656 Z"/>
+  </g>
+</svg>

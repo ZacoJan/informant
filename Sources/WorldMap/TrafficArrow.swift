@@ -25,7 +25,9 @@ public struct TrafficArrow {
     /// map on one side and comes back on the other, as across the Pacific.
     public let shifts: [Double]
 
-    public init(from: Point, to: Point, mapWidth w: Double, mapHeight h: Double) {
+    /// `unit` is the width of the map before zooming in, which sets the size of loops.
+    public init(from: Point, to: Point, mapWidth w: Double, mapHeight h: Double, unit: Double? = nil) {
+        let unit = unit ?? w
         a = from
         var end = to
         var shifts = [0.0]
@@ -38,9 +40,9 @@ public struct TrafficArrow {
         b = end
         let dx = end.x - from.x, dy = end.y - from.y
         let length = (dx * dx + dy * dy).squareRoot()
-        if length <= w * 0.012 {
+        if length <= unit * 0.012 {
             // Too close to see: go round in a loop.
-            let r = w * 0.05
+            let r = unit * 0.05
             c1 = Point(x: from.x - r, y: from.y - 1.4 * r)
             c2 = Point(x: end.x + r, y: end.y - 1.4 * r)
         } else {
@@ -71,7 +73,10 @@ public struct TrafficArrow {
     /// Outline of the line between two points of the path, with a width that
     /// changes evenly from one end to the other.
     public func ribbon(from t0: Double, to t1: Double, startWidth: Double, endWidth: Double) -> [Point] {
-        let steps = max(2, Int((t1 - t0) * 48))
+        // Zoomed in, a long path needs more points to stay smooth.
+        let dx = b.x - a.x, dy = b.y - a.y
+        let full = min(400, max(48, (dx * dx + dy * dy).squareRoot() / 25))
+        let steps = max(2, Int((t1 - t0) * full))
         var left = [Point](), right = [Point]()
         for i in 0...steps {
             let f = Double(i) / Double(steps)

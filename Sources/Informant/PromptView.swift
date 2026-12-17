@@ -117,7 +117,7 @@
             .frame(height: min(280, CGFloat(queue.prompts.count) * 24 + CGFloat(queue.groups.count) * 30 + 24))
         }
 
-        /// Answers every prompt of one app with its most specific choice.
+        /// Answers every prompt of one app for its website, or its address if it has no name.
         private func decideAll(_ prompts: [PromptRequest], allow: Bool) {
             for p in prompts {
                 let scope: PromptScope = p.hostname == nil ? .ip : .host
@@ -211,6 +211,10 @@
                             + (countryName.map { " · \($0)" } ?? "")
                     )
                     .font(.caption).foregroundColor(.secondary)
+                    if let list = prompt.flaggedBy {
+                        Text("Warning: this is on the threat list \"\(list)\".").font(.caption).foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if prompt.held {
                         Text("Held by fail-closed mode until you decide.").font(.caption).foregroundColor(.orange)
                     }

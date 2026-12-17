@@ -6,7 +6,7 @@
 
     // informant-dns receives open BPF descriptors from informantd, switches to
     // `nobody`, enters a sandbox, and prints "A <ip> <ttl> <name>" for each DNS
-    // response that answers a query this Mac sent.
+    // response that answers a query it saw.
     //
     // `--selftest <ifname>` checks that the sandbox blocks moving a descriptor
     // to another interface, then exits.

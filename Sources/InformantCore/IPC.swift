@@ -44,24 +44,33 @@ public enum DaemonRequest: Codable, Sendable {
     case setPanic(Bool)
     case refreshFeeds
     /// Adds a list from a file or pasted text and turns it on.
-    case importList(name: String, text: String, allow: Bool)
+    case importList(name: String, text: String, use: ListUse)
+    /// Adds more entries to a list that came from a file or text.
+    case extendList(id: String, text: String)
+    /// The entries of such a list, with their notes.
+    case listText(id: String)
+    case changeEntries(id: String, entries: [String], change: EntryChange)
+    /// Which lists have these servers on them?
+    case matchLists([SeenAddress])
     /// The saved settings or rules, with the entries of lists from files.
     case exportBackup(settings: Bool, rules: Bool)
     case importBackup(Backup, replaceRules: Bool)
     /// Traffic totals for the last `hours` hours.
     case statistics(hours: Int)
     case clearStatistics
-    /// Running totals by country, for the live map.
+    /// Running totals by address, for the live map.
     case liveTraffic
 
-    /// Requests that weaken protection or change settings need admin approval.
+    /// Requests that weaken protection, change settings or delete data need admin
+    /// approval. Answers to the daemon's own questions do not.
     public var requiresAuthorization: Bool {
         switch self {
-        case .removeRule, .replaceRule, .updateSettings, .setPanic, .clearStatistics, .importList, .importBackup:
+        case .removeRule, .replaceRule, .updateSettings, .setPanic, .clearStatistics, .importList, .extendList,
+            .changeEntries, .importBackup:
             return true
         case .addRule(let r): return r.action == .allow
         case .snapshot, .answerPrompt, .confirmFailClosed, .revertFailClosed, .refreshFeeds, .statistics, .liveTraffic,
-            .exportBackup:
+            .exportBackup, .listText, .matchLists:
             return false
         }
     }
@@ -74,6 +83,9 @@ public enum DaemonResponse: Codable, Sendable {
     case statistics(StatsSummary)
     case liveTraffic([String: PlaceTraffic])
     case backup(Backup)
+    case listText(String)
+    /// By list, the positions of the servers on it.
+    case listMatches([String: [Int]])
 }
 
 public struct DaemonStatus: Hashable, Codable, Sendable {
@@ -86,7 +98,7 @@ public struct DaemonStatus: Hashable, Codable, Sendable {
     public var droppedEvents: UInt64
     public var countryEntries: Int
     public var feedEntries: Int
-    /// Hostnames learned from DNS responses that matched a query.
+    /// Addresses with a name learned from a DNS response that matched a query.
     public var dnsNames: Int
     public var dnsHelperRestarts: Int
     /// How often pf or the anchor had to be restored.
@@ -138,6 +150,19 @@ public enum DaemonEvent: Codable, Sendable {
     case status(DaemonStatus)
     case config(Config)
     case feeds([FeedStatus])
+}
+
+/// An address that a name was just found to have.
+public struct DNSRecord: Equatable, Sendable {
+    public var ip: IPAddress
+    public var ttl: UInt32
+    public var name: String
+
+    public init(ip: IPAddress, ttl: UInt32 = 0, name: String) {
+        self.ip = ip
+        self.ttl = ttl
+        self.name = name
+    }
 }
 
 /// Line format the helpers send to the daemon. The daemon checks every field again.

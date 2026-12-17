@@ -20,7 +20,7 @@
             var hash: Int
             var empty: Bool
         }
-        /// The files written for countries and feeds, and what they were made from.
+        /// The files written for lists, countries and networks, and what they were made from.
         private var savedLists: (lists: PolicySnapshot.Lists, files: [String: TableFile], dropped: Int)?
         /// Rules for single connections; nil until first loaded.
         private var loadedAppRules: String?
@@ -65,7 +65,7 @@
             let small = policy.ruleTables()
             _ = write(small)
 
-            // Country and feed tables can hold 180,000 entries. Reuse their files
+            // The tables of lists, countries and networks can hold up to 180,000 entries. Reuse their files
             // unless the lists changed. Room for rules is set aside in steps, so
             // that one more rule does not change how many entries fit.
             let used = small.values.reduce(0) { $0 + $1.count }
@@ -179,11 +179,11 @@
             }
         }
 
-        /// Adds one address to a table without a full reload. The next `apply`
+        /// Adds addresses to a table without a full reload. The next `apply`
         /// replaces the whole table.
-        func addToTable(_ name: String, _ ip: IPAddress) {
-            guard active else { return }
-            _ = pfctl(["-a", PFCompiler.anchor, "-t", name, "-T", "add", ip.description])
+        func addToTable(_ name: String, _ ips: [IPAddress]) {
+            guard active, !ips.isEmpty else { return }
+            _ = pfctl(["-a", PFCompiler.anchor, "-t", name, "-T", "add"] + ips.map(\.description))
             loadedTables[name] = nil
         }
 

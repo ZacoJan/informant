@@ -20,9 +20,19 @@
         @Published private(set) var feeds: [FeedStatus] = []
         @Published var lastError: String?
 
-        /// Called on the main queue for each new prompt.
+        /// Called on the main queue for each new prompt, and again if its details change.
         var onPrompt: ((PromptRequest) -> Void)?
         var onPromptResolved: ((UUID) -> Void)?
+        /// Called with every new report of connections, and the names of the lists.
+        var onFlows: (([FlowEvent], [String: String]) -> Void)?
+        /// Called when a list turns out to have servers on it that apps used before.
+        var onPastContacts: ((_ list: String, [PastContact]) -> Void)?
+
+        /// By list: what apps connected to before the list had it.
+        @Published private(set) var pastContacts: [String: [PastContact]] = [:]
+        private var lookBackPending = false
+        /// False until the first look back, which only brings old results back.
+        private var lookedBack = false
 
         let history: HistoryStore
         /// Sample statistics for `--cli render`; nil in normal use.
@@ -83,7 +93,8 @@
                 self.config = s.config
                 self.feeds = s.feeds
                 self.flows = FlowEvent.latestPerFlow(s.flows).reversed()
-                self.history.record(s.flows)
+                self.lookBackSoon()
+                self.history.record(s.flows, lists: s.config.settings.listNames)
                 let known = Set(self.prompts.map(\.id))
                 self.prompts = s.prompts
                 for id in known.subtracting(s.prompts.map(\.id)) { self.onPromptResolved?(id) }
@@ -101,8 +112,9 @@
         private func apply(_ e: DaemonEvent) {
             switch e {
             case .flows(let batch):
-                history.record(batch)
+                history.record(batch, lists: config.settings.listNames)
                 flows = FlowEvent.merge(flows, batch, limit: maxFlows)
+                onFlows?(batch, config.settings.listNames)
             case .prompt(let p):
                 // Sent again when the website's name becomes known.
                 if let i = prompts.firstIndex(where: { $0.id == p.id }) { prompts[i] = p } else { prompts.append(p) }
@@ -116,6 +128,66 @@
                 config = c
             case .feeds(let f):
                 feeds = f
+                lookBackSoon()
+            }
+        }
+
+        func clearHistory() {
+            history.clear()
+            pastContacts = [:]
+        }
+
+        // MARK: Looking back
+
+        private var watchedLists: [String] {
+            config.settings.enabledFeeds.filter { config.settings.use(of: $0) != .allow }
+        }
+
+        /// Checks the history against the lists, once after several changes in a row.
+        private func lookBackSoon() {
+            guard !lookBackPending else { return }
+            lookBackPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                self?.lookBackPending = false
+                self?.lookBack()
+            }
+        }
+
+        private func lookBack() {
+            guard connected else { return }
+            guard !watchedLists.isEmpty else {
+                pastContacts = [:]
+                lookedBack = true
+                return
+            }
+            history.contacts { [weak self] contacts in self?.match(contacts[...], found: [:]) }
+        }
+
+        /// Asks the daemon, which has the lists, in as many parts as needed.
+        private func match(_ rest: ArraySlice<PastContact>, found: [String: [PastContact]]) {
+            guard !rest.isEmpty else { return finishLookBack(found) }
+            let part = Array(rest.prefix(SeenAddress.maxPerRequest))
+            send(.matchLists(part.map(\.address)), quiet: true) { [weak self] resp in
+                guard case .listMatches(let matches) = resp else { return }
+                var found = found
+                for (list, positions) in matches {
+                    found[list, default: []] += positions.filter(part.indices.contains).map { part[$0] }
+                }
+                self?.match(rest.dropFirst(part.count), found: found)
+            }
+        }
+
+        private func finishLookBack(_ found: [String: [PastContact]]) {
+            let watched = Set(watchedLists)
+            let found = found.filter { watched.contains($0.key) }
+            let before = pastContacts
+            pastContacts = found
+            defer { lookedBack = true }
+            guard lookedBack else { return }
+            for (list, contacts) in found {
+                let known = Set((before[list] ?? []).map(\.id))
+                let new = contacts.filter { !known.contains($0.id) }
+                if !new.isEmpty { onPastContacts?(list, new) }
             }
         }
 

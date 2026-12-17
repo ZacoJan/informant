@@ -5,7 +5,7 @@
         static let support = "/Library/Application Support/Informant"
         static let config = support + "/config.json"
         static let feeds = support + "/feeds"
-        /// Address ranges of the blocked networks. Not a valid feed id, so no list can use this name.
+        /// Address ranges of the networks that the user or a list names. Not a valid feed id, so no list can use this name.
         static let networks = feeds + "/_networks.txt"
         /// Table files that pf loads with the anchor rules.
         static let tables = support + "/tables"

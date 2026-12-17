@@ -12,7 +12,7 @@
         let geo: GeoNames
         let openMap: () -> Void
         let showOptions: () -> Void
-        @ViewState private var counts: [String: (allowed: Int, blocked: Int)] = [:]
+        @ViewState private var counts: [MapPlace: DecisionCounts] = [:]
         private let refresh = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
         private static let mapWidth: CGFloat = 640
@@ -20,14 +20,15 @@
 
         /// The list is added at the side, so the map keeps its size.
         static func size(connections: Bool) -> NSSize {
-            NSSize(width: mapWidth + (connections ? listWidth : 0), height: 400)
+            NSSize(width: mapWidth + (connections ? listWidth : 0), height: 430)
         }
 
         var body: some View {
             let size = MapPopover.size(connections: prefs.popoverConnections)
             HStack(spacing: 0) {
                 VStack(spacing: 8) {
-                    HStack {
+                    HStack(spacing: 8) {
+                        Image(nsImage: HatIcon.image(width: 24))
                         Text(client.connected ? "Informant is running" : "Informant: daemon not connected").bold()
                         Spacer()
                         Text(detail).foregroundColor(.secondary).lineLimit(1).help(detail)
@@ -36,12 +37,14 @@
                         map: geo.map, counts: counts,
                         blocked: Set(client.config.settings.blockedCountries),
                         selected: nil, colors: prefs.mapColors, live: prefs.liveTraffic,
-                        home: prefs.home(geo), client: client, alwaysVisible: true
+                        home: prefs.home(geo), client: client, geo: geo, alwaysVisible: true
                     ) { _ in openMap() }
                     .cornerRadius(6)
-                    .help("Where apps connected in the last hour. Click to open the full map.")
+                    Legend(colors: prefs.mapColors, live: prefs.liveTraffic, minimum: 112).font(.callout)
                     HStack {
                         Button(action: showOptions) { label("Options", "chevron.right") }
+                        Spacer()
+                        Text("Last hour. Click the map to open it in full.").font(.caption).foregroundColor(.secondary)
                         Spacer()
                         Button(action: { prefs.popoverConnections.toggle() }) {
                             label("Connections", prefs.popoverConnections ? "chevron.left" : "chevron.right")
@@ -79,13 +82,13 @@
                 parts.append(c.settings.mode == .ask ? "Asking" : "Monitoring only")
             }
             let blocked = counts.values.reduce(0) { $0 + $1.blocked }
-            let total = counts.values.reduce(blocked) { $0 + $1.allowed }
+            let total = counts.values.reduce(0) { $0 + $1.total }
             parts.append("Last hour: \(total) connections, \(blocked) blocked")
             return parts.joined(separator: " · ")
         }
 
         private func load() {
-            client.history.countryCounts(hours: 1) { counts = $0 }
+            client.history.placeCounts(hours: 1, geo: geo) { counts = $0 }
         }
     }
 #endif

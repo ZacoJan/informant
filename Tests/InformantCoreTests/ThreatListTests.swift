@@ -214,6 +214,9 @@ final class ThreatListTests: XCTestCase {
             "::", "2a00:1::/32", "::ffff:1.2.3.4", "/", "-", ".", "0.0.0.0/0", "::/0", "10.0.0.1", "999.1.1.1",
             "1.2.3.4:443",
             "\u{301}", "\u{feff}", "\0", "4294967296", "AS4294967296", String(repeating: "9", count: 97), "é", "/129",
+            " # ", "until ", "2027-01-31", "evil.example", "evil[.]example", "hxxp://", "domain",
+            "domain-name:value = ", "@", "||", "^", "*.",
+            "0.0.0.0 ",
             "/33",
         ]
         for _ in 0..<4000 {
@@ -226,7 +229,10 @@ final class ThreatListTests: XCTestCase {
             let r = FeedParser.read(Data(bytes))
             XCTAssertTrue(r.entries.allSatisfy(FeedParser.isUsable))
             XCTAssertTrue(r.asns.allSatisfy { ASN.isPublic($0) && ASN.shared[$0] == nil })
-            XCTAssertEqual(FeedParser.parse(r.text), FeedParseResult(entries: r.entries, asns: r.asns))
+            XCTAssertTrue(r.domains.allSatisfy { Domain.normalize($0) == $0 && Domain.isListable($0) })
+            var clean = r
+            clean.rejected = 0
+            XCTAssertEqual(FeedParser.parse(r.text), clean)
             _ = ASNRanges.parse(String(decoding: bytes, as: UTF8.self))
             var s = ASNTableScanner(wanted: [24940])
             bytes.withUnsafeBufferPointer { s.consume($0) }
@@ -238,7 +244,8 @@ final class ThreatListTests: XCTestCase {
     func testHostileFilesAreReadInLinearTime() {
         let start = Date()
         for s in [
-            "a", "1", "-", ":", "a://", "<", "<!--", "<a>", "[.]", "\r\n", "\u{301}", "5.0.0.1-5.255.255.254\n",
+            "a", "1", "a.b,", "a.example,domain\n", "{", "{\"domain\",", "a[.]", "0.0.0.0 a.b ", "-", ":", "a://", "<",
+            "<!--", "<a>", "[.]", "\r\n", "\u{301}", "5.0.0.1-5.255.255.254\n",
             "::1-ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe\n",
         ] {
             for prefix in ["", "<html>"] {
@@ -321,7 +328,7 @@ final class ThreatListTests: XCTestCase {
         s.customFeeds = [FeedSource(id: "x", name: "", url: "", info: "")]
         s.enabledFeeds = []
         XCTAssertThrowsError(try s.validated(), "only an imported list may have no link")
-        XCTAssertTrue(DaemonRequest.importList(name: "", text: "", allow: false).requiresAuthorization)
+        XCTAssertTrue(DaemonRequest.importList(name: "", text: "", use: .block).requiresAuthorization)
     }
 
     func testBlockedNetworkAndPrecedence() {

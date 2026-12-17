@@ -13,7 +13,7 @@ extension CIDR {
         isHost ? network.description : "\(network) – \(lastAddress)"
     }
 
-    /// "256 addresses", "65,536 addresses", or "a very large range" for big IPv6 ranges.
+    /// "256 addresses", "65,536 addresses", or "a whole IPv6 network" for big IPv6 ranges.
     public var sizeText: String {
         let hostBits = family.bitWidth - prefix
         if hostBits == 0 { return "1 address" }

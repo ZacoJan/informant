@@ -49,11 +49,11 @@ public struct AppOverride: Hashable, Sendable {
 }
 
 extension PFCompiler {
-    /// More connections than this are not overridden; blocks come first.
+    /// The most overrides pf gets. The last ones in the order of `appRules` are left out.
     public static let maxOverrides = 4000
 
     /// The rules for the app anchor. Connections come before unconnected
-    /// sockets, which match on the local port alone.
+    /// sockets, which match on the local port alone, and blocks before allows.
     public static func appRules(_ overrides: some Sequence<AppOverride>) -> String {
         let unique = Set(overrides)
         let order = unique.sorted { a, b in

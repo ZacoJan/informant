@@ -45,12 +45,21 @@ main() {
     [ "$actual" = "$sha256" ] || die "checksum mismatch (expected $sha256, got $actual); nothing was installed."
     say "Checksum verified."
 
-    tar -C "$tmp" -xzf "$tmp/$name"
-    [ -x "$tmp/informant-$version-arm64/install.sh" ] || die "archive layout not recognised"
-
     say "Installing (macOS will ask for your administrator password)..."
     # sudo asks for the password on the terminal, which works with curl | bash.
-    sudo "$tmp/informant-$version-arm64/install.sh" --from "$tmp/informant-$version-arm64" </dev/null
+    # Other programs of this user could swap the files while it waits, so root
+    # checks its own copy and installs that.
+    # shellcheck disable=SC2016
+    sudo /bin/bash -c '
+        set -euo pipefail
+        dir="$(mktemp -d /tmp/informant-install.XXXXXXXX)"
+        trap "rm -rf \"$dir\"" EXIT
+        cp "$1" "$dir/archive.tar.gz"
+        [ "$(shasum -a 256 "$dir/archive.tar.gz" | cut -c1-64)" = "$2" ] || {
+            echo "Informant install: the download was changed; nothing was installed." >&2; exit 1; }
+        tar -C "$dir" -xzf "$dir/archive.tar.gz"
+        "$dir/$3/install.sh" --from "$dir/$3"
+    ' informant-install "$tmp/$name" "$sha256" "informant-$version-arm64" </dev/null
 }
 
 main "$@"

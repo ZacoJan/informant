@@ -22,7 +22,7 @@ mkdir -p "$STAGE/Informant.app/Contents/MacOS" "$STAGE/Informant.app/Contents/Re
 
 cp "$BUILD/Informant" "$STAGE/Informant.app/Contents/MacOS/Informant"
 cp Resources/Info.plist "$STAGE/Informant.app/Contents/Info.plist"
-cp Resources/world.bin "$STAGE/Informant.app/Contents/Resources/"
+cp Resources/{world,world-detail,states,places}.bin Resources/AppIcon.icns "$STAGE/Informant.app/Contents/Resources/"
 for b in informantd informant-dns informant-feeds; do cp "$BUILD/$b" "$STAGE/bin/$b"; done
 cp Resources/dbip-country-lite.mmdb Resources/com.informant.daemon.plist Resources/authorization-right.plist \
    Resources/com.informant.app.plist "$STAGE/share/"
@@ -33,6 +33,11 @@ if [ "${INFORMANT_COVERAGE:-}" = 1 ]; then
     /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" \
         -c "Add :EnvironmentVariables:LLVM_PROFILE_FILE string /tmp/informant-prof/informantd-%c%p.profraw" \
         "$STAGE/share/com.informant.daemon.plist"
+fi
+
+# Symbol names are only for debugging, and make up much of a Swift program.
+if [ "${INFORMANT_COVERAGE:-}" != 1 ]; then
+    for b in "$STAGE"/bin/* "$STAGE/Informant.app/Contents/MacOS/Informant"; do strip -x "$b" 2>/dev/null || true; done
 fi
 
 # Sign ad hoc with the hardened runtime. The installer pins the app's code

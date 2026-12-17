@@ -1,7 +1,7 @@
 #!/bin/bash
 # Removes Informant completely and restores unfiltered networking.
-#   sudo ./uninstall.sh          keep per-user connection history
-#   sudo ./uninstall.sh --purge  also delete history and preferences in every user's Library
+#   sudo ./uninstall.sh          keep per-user history and preferences
+#   sudo ./uninstall.sh --purge  also delete them, for every user
 set -uo pipefail
 
 [ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"

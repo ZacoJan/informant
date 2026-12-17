@@ -1,16 +1,56 @@
 import Foundation
 
-/// Traffic with one country since the daemon started.
+/// Traffic with one address since it became active. Quiet addresses are
+/// dropped after a while and start again from zero.
 public struct PlaceTraffic: Hashable, Codable, Sendable {
     public var bytesIn: UInt64
     public var bytesOut: UInt64
     /// New connections that were blocked.
     public var blocked: UInt64
+    public var country: String?
 
-    public init(bytesIn: UInt64 = 0, bytesOut: UInt64 = 0, blocked: UInt64 = 0) {
+    public init(bytesIn: UInt64 = 0, bytesOut: UInt64 = 0, blocked: UInt64 = 0, country: String? = nil) {
         self.bytesIn = bytesIn
         self.bytesOut = bytesOut
         self.blocked = blocked
+        self.country = country
+    }
+}
+
+/// The addresses in use right now, for the live map.
+public struct ActiveTraffic {
+    /// Seconds without traffic after which an address is forgotten. Longer
+    /// than the time between two looks by the map.
+    static let quiet = 30.0
+    static let limit = 2000
+
+    private var entries: [IPAddress: (traffic: PlaceTraffic, last: Double)] = [:]
+    private var nextTidy = 0
+
+    public init() {}
+
+    /// Addresses without a known country are not on the map.
+    public mutating func add(_ ip: IPAddress, country: String?, now: Double, _ change: (inout PlaceTraffic) -> Void) {
+        guard let country = country else { return }
+        if entries[ip] == nil, entries.count >= max(nextTidy, 200) {
+            tidy(now: now)
+            // Not again for every new address while most of them are busy.
+            nextTidy = min(entries.count * 2, ActiveTraffic.limit)
+            guard entries.count < ActiveTraffic.limit else { return }
+        }
+        var e = entries[ip] ?? (PlaceTraffic(country: country), now)
+        change(&e.traffic)
+        e.last = now
+        entries[ip] = e
+    }
+
+    public mutating func totals(now: Double) -> [String: PlaceTraffic] {
+        tidy(now: now)
+        return Dictionary(entries.map { ($0.key.description, $0.value.traffic) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    private mutating func tidy(now: Double) {
+        entries = entries.filter { now - $0.value.last < ActiveTraffic.quiet }
     }
 }
 
@@ -19,19 +59,24 @@ public enum TrafficDirection: String, Codable, CaseIterable, Sendable {
     case inbound, outbound
 }
 
-/// Turns running totals into the arrows on the map. Each country has a lane
-/// per direction, and a lane fires an arrow again and again while data moves.
+/// Turns running totals into the arrows on the map. Each place has a lane
+/// per direction and one for blocked connections. A lane fires an arrow again and again while data moves.
 /// Times are seconds on any steady clock.
 public struct LiveLanes {
     public struct Key: Hashable, Sendable {
-        public var country: String
+        public var place: MapPlace
         public var direction: TrafficDirection
         public var blocked: Bool
 
-        public init(country: String, direction: TrafficDirection, blocked: Bool = false) {
-            self.country = country
+        public init(place: MapPlace, direction: TrafficDirection, blocked: Bool = false) {
+            self.place = place
             self.direction = direction
             self.blocked = blocked
+        }
+
+        /// A fixed order, so that lanes do not swap places while drawing.
+        var order: (String, Double, Double, String, Int) {
+            (place.country, place.lon, place.lat, direction.rawValue, blocked ? 1 : 0)
         }
     }
 
@@ -90,32 +135,37 @@ public struct LiveLanes {
         1.5 + 6.5 * min(1, max(0, log10(max(r, 1) / 1000) / 4))
     }
 
-    public mutating func update(_ totals: [String: PlaceTraffic], now: Double) {
+    /// `totals` are by address, and `locate` finds an address on the map.
+    public mutating func update(
+        _ totals: [String: PlaceTraffic], now: Double, locate: (String, PlaceTraffic) -> MapPlace?
+    ) {
         defer { last = (totals, now) }
         lanes = lanes.filter { $0.value.lands + LiveLanes.fade > now }
         guard let last = last, now > last.time, now - last.time <= LiveLanes.maxGap else { return }
-        var moving = [(Key, Double)]()
-        var blocked = [(Key, Double)]()
-        for (country, t) in totals {
-            let old = last.totals[country] ?? PlaceTraffic()
+        var moving = [Key: Double]()
+        var blocked = [Key: Double]()
+        for (address, t) in totals {
+            let old = last.totals[address] ?? PlaceTraffic()
+            guard t != old else { continue }
             // Smaller totals mean the daemon restarted: wait for the next ones.
-            guard t.bytesIn >= old.bytesIn, t.bytesOut >= old.bytesOut, t.blocked >= old.blocked else { continue }
+            guard t.bytesIn >= old.bytesIn, t.bytesOut >= old.bytesOut, t.blocked >= old.blocked,
+                let place = locate(address, t)
+            else { continue }
             let seconds = now - last.time
             if t.bytesIn > old.bytesIn {
-                let rate = Double(t.bytesIn - old.bytesIn) / seconds
-                moving.append((Key(country: country, direction: .inbound), rate))
+                moving[Key(place: place, direction: .inbound), default: 0] += Double(t.bytesIn - old.bytesIn) / seconds
             }
             if t.bytesOut > old.bytesOut {
-                let rate = Double(t.bytesOut - old.bytesOut) / seconds
-                moving.append((Key(country: country, direction: .outbound), rate))
+                moving[Key(place: place, direction: .outbound), default: 0] +=
+                    Double(t.bytesOut - old.bytesOut) / seconds
             }
             if t.blocked > old.blocked {
-                blocked.append(
-                    (Key(country: country, direction: .outbound, blocked: true), Double(t.blocked - old.blocked)))
+                blocked[Key(place: place, direction: .outbound, blocked: true), default: 0] +=
+                    Double(t.blocked - old.blocked)
             }
         }
-        func busiest(_ list: [(Key, Double)], _ n: Int) -> ArraySlice<(Key, Double)> {
-            list.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.country < $1.0.country }.prefix(n)
+        func busiest(_ list: [Key: Double], _ n: Int) -> ArraySlice<(key: Key, value: Double)> {
+            list.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key.order < $1.key.order }.prefix(n)
         }
         for (key, _) in busiest(blocked, LiveLanes.maxBlocked) { activate(key, width: 2.5, now: now) }
         for (key, rate) in busiest(moving, LiveLanes.maxLanes) {
@@ -133,7 +183,9 @@ public struct LiveLanes {
             return
         }
         // Spread the starts, so the arrows do not all fly in step.
-        let seed = key.country.utf8.reduce(key.direction == .inbound ? 50 : 0) { ($0 * 31 + Int($1)) % 100 }
+        let seed = (key.place.country + key.place.town).utf8.reduce(key.direction == .inbound ? 50 : 0) {
+            ($0 * 31 + Int($1)) % 100
+        }
         let start = now + Double(seed) / 100 * 0.9
         lanes[key] = State(
             start: start, activeUntil: start + LiveLanes.hold, oldWidth: width, newWidth: width, widthChanged: now)
@@ -149,7 +201,7 @@ public struct LiveLanes {
                 key: key, width: s.width(at: now), opacity: opacity,
                 progress: flying ? since / LiveLanes.flight : nil)
         }
-        .sorted { ($0.key.country, $0.key.direction.rawValue) < ($1.key.country, $1.key.direction.rawValue) }
+        .sorted { $0.key.order < $1.key.order }
     }
 
     /// True when there is nothing left to animate.

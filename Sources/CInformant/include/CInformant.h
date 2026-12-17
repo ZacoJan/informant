@@ -5,7 +5,8 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-/// One connected TCP/UDP socket as seen through libproc or NetworkStatistics.
+/// One TCP/UDP socket as seen through libproc or NetworkStatistics. The remote
+/// side is zero while it is not connected.
 typedef struct {
     int32_t pid;
     uint8_t proto;  // 6 = TCP, 17 = UDP
@@ -26,7 +27,7 @@ typedef struct {
 /// Returns the number written to `out`, or -1 on error.
 int inf_list_sockets(inf_socket_t *out, int max);
 
-/// Executable path of a process. Returns its length, or -1.
+/// Executable path of a process. Returns its length, or 0 or less on failure.
 int inf_proc_path(int32_t pid, char *buf, uint32_t len);
 
 /// Process start time in microseconds since 1970, or 0 on failure.

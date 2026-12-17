@@ -251,3 +251,12 @@ final class MMDBFormatTests: XCTestCase {
         XCTAssertThrowsError(try d.decode(at: 0), "a pointer to itself must not loop forever")
     }
 }
+
+extension MMDBReader.Decoder {
+    /// The copy is never freed, which is fine in a test.
+    init(buf: [UInt8], sectionStart: Int) {
+        let copy = UnsafeMutableRawBufferPointer.allocate(byteCount: buf.count, alignment: 8)
+        copy.copyBytes(from: buf)
+        self.init(buf: UnsafeRawBufferPointer(copy), sectionStart: sectionStart)
+    }
+}

@@ -11,7 +11,8 @@
     /// `nobody` in a sandbox. Its output is treated as untrusted.
     final class DNSHelperSupervisor {
         private let queue: DispatchQueue
-        private let onRecord: (IPAddress, UInt32, String) -> Void
+        /// Gets all answers of one read together.
+        private let onRecords: ([DNSRecord]) -> Void
         private var pid: pid_t = 0
         private var source: DispatchSourceRead?
         private var lineBuffer = Data()
@@ -20,9 +21,9 @@
         private(set) var running = false
         private(set) var restarts = 0
 
-        init(queue: DispatchQueue, onRecord: @escaping (IPAddress, UInt32, String) -> Void) {
+        init(queue: DispatchQueue, onRecords: @escaping ([DNSRecord]) -> Void) {
             self.queue = queue
-            self.onRecord = onRecord
+            self.onRecords = onRecords
         }
 
         func run(interfaces: [String]) {
@@ -73,14 +74,16 @@
             }
             backoff = 1
             lineBuffer.append(contentsOf: buf[0..<n])
+            var records = [DNSRecord]()
             while let nl = lineBuffer.firstIndex(of: 0x0a) {
                 let line = lineBuffer[lineBuffer.startIndex..<nl]
                 lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
                 if let s = String(data: line, encoding: .utf8), let rec = HelperProtocol.parseDNSLine(Substring(s)) {
-                    onRecord(rec.0, rec.1, rec.2)
+                    records.append(DNSRecord(ip: rec.0.unmapped, ttl: rec.1, name: rec.2))
                 }
             }
             if lineBuffer.count > HelperProtocol.maxLineLength { lineBuffer.removeAll() }
+            if !records.isEmpty { onRecords(records) }
         }
 
         func stop() {

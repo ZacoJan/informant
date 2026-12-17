@@ -84,15 +84,30 @@ public enum VerdictReason: Hashable, Codable, Sendable {
         case .defaultBlock: return "No rule (fail-closed)"
         }
     }
+
+    /// The same, with the name of the threat list instead of its id.
+    public func text(lists: [String: String]) -> String {
+        if case .feed(let id) = self { return "Threat list: \(lists[id] ?? id)" }
+        return label
+    }
 }
 
 public struct Verdict: Hashable, Codable, Sendable {
     public var allowed: Bool
     public var reason: VerdictReason
+    /// The list that marks this destination without blocking it.
+    public var flaggedBy: String?
 
-    public init(allowed: Bool, reason: VerdictReason) {
+    public init(allowed: Bool, reason: VerdictReason, flaggedBy: String? = nil) {
         self.allowed = allowed
         self.reason = reason
+        self.flaggedBy = flaggedBy
+    }
+
+    /// The list the destination is on, whether it was blocked or only flagged.
+    public var threatList: String? {
+        if case .feed(let id) = reason { return id }
+        return flaggedBy
     }
 }
 
@@ -193,7 +208,8 @@ public enum PromptScope: String, Codable, CaseIterable, Sendable {
 }
 
 public enum PromptDecision: Hashable, Codable, Sendable {
-    /// Allow for this process until it exits.
+    /// No more questions about this destination from this process for an hour. If
+    /// it is blocked, it is opened for 15 minutes.
     case allowOnce
     case allowAlways(PromptScope)
     case block(PromptScope)
@@ -210,12 +226,14 @@ public struct PromptRequest: Hashable, Codable, Identifiable, Sendable {
     public var proto: TransportProtocol
     public var hostname: String?
     public var country: String?
-    /// True if the connection is being held (fail-closed mode).
+    /// True if the connection stays blocked until this is answered (fail-closed mode).
     public var held: Bool
+    /// The name of a list that flags this destination.
+    public var flaggedBy: String?
 
     public init(
         id: UUID = UUID(), created: Date = Date(), app: AppInfo, remote: IPAddress, remotePort: UInt16,
-        proto: TransportProtocol, hostname: String?, country: String?, held: Bool
+        proto: TransportProtocol, hostname: String?, country: String?, held: Bool, flaggedBy: String? = nil
     ) {
         self.id = id
         self.created = created
@@ -226,6 +244,7 @@ public struct PromptRequest: Hashable, Codable, Identifiable, Sendable {
         self.hostname = hostname
         self.country = country
         self.held = held
+        self.flaggedBy = flaggedBy
     }
 
     /// One prompt per app and destination domain (or IP).

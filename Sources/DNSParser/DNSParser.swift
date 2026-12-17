@@ -118,7 +118,7 @@ public enum DNSParser {
                 let target = (len & 0x3f) << 8 | Int(m[pos + 1])
                 if end == nil { end = pos + 2 }
                 jumps += 1
-                // Only backward pointers are valid. This also prevents loops.
+                // Only backward pointers are valid. The limit on jumps stops loops.
                 guard jumps <= maxNameJumps, target < pos else { return nil }
                 pos = target
             case 0x00:
@@ -227,10 +227,10 @@ public enum PacketParser {
     }
 }
 
-/// Remembers DNS queries this Mac sent, and accepts only responses that
-/// match one: same server, client address and port, transaction id and
-/// question, within `timeout` seconds. This stops forged responses from
-/// planting hostnames or adding addresses to domain rules.
+/// Remembers the DNS queries it sees, and accepts only responses that match
+/// one: same server, client address and port, transaction id and question,
+/// within `timeout` seconds. A forged response alone does nothing. Someone on
+/// the same network could still forge the query too.
 public struct DNSQueryTracker {
     struct Key: Hashable {
         var client: IPAddress
@@ -252,6 +252,7 @@ public struct DNSQueryTracker {
     }
 
     public var count: Int { pending.count }
+    var remembered: Int { order.count }
 
     /// Processes one captured datagram. Returns the trusted answers if it is
     /// a response to an outstanding query.
@@ -272,20 +273,18 @@ public struct DNSQueryTracker {
     }
 
     private mutating func insert(_ key: Key, now: Date) {
-        expire(now: now)
-        if pending.count >= capacity, let oldest = pending.min(by: { $0.value < $1.value }) {
-            pending.removeValue(forKey: oldest.key)
+        // Anyone on the network can send queries, so a flood of them must stay cheap.
+        while head < order.count, order.count - head >= capacity || now.timeIntervalSince(order[head].1) > timeout {
+            forgetOldest()
         }
         pending[key] = now
         order.append((key, now))
     }
 
-    private mutating func expire(now: Date) {
-        while head < order.count, now.timeIntervalSince(order[head].1) > timeout {
-            let (k, t) = order[head]
-            if pending[k] == t { pending.removeValue(forKey: k) }
-            head += 1
-        }
+    private mutating func forgetOldest() {
+        let (k, t) = order[head]
+        if pending[k] == t { pending.removeValue(forKey: k) }
+        head += 1
         if head > 1024, head * 2 > order.count {
             order.removeFirst(head)
             head = 0

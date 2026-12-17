@@ -110,6 +110,70 @@ public struct DomainAddresses {
     }
 }
 
+/// The addresses that domains on lists have resolved to. Lists can hold
+/// 100,000 domains, so only those this Mac looks up take up space.
+public struct ListedNames {
+    private struct Seen {
+        var name: String
+        var until: Date
+    }
+    private var lists: [String: DomainSet] = [:]
+    private var seen: [String: [IPAddress: Seen]] = [:]
+    /// How long an address counts after it was last in a DNS answer, or longer, up
+    /// to a day, if the answer says so. Shorter than for a rule: lists name many sites on shared servers, where
+    /// a blocked address can belong to other sites too.
+    public let lifetime: TimeInterval
+    public let maxPerList: Int
+
+    public init(lifetime: TimeInterval = 3600, maxPerList: Int = 4096) {
+        self.lifetime = lifetime
+        self.maxPerList = max(1, maxPerList)
+    }
+
+    /// Replaces the lists, and forgets addresses of domains no longer on them.
+    public mutating func setLists(_ new: [String: DomainSet]) {
+        lists = new.filter { !$0.value.isEmpty }
+        for (id, ips) in seen {
+            let kept = ips.filter { lists[id]?.covers($0.value.name) == true }
+            seen[id] = kept.isEmpty ? nil : kept
+        }
+    }
+
+    /// Records that `name` is at `ip`. Returns the lists for which that is new.
+    /// Whoever runs a listed domain chooses its address, so one on the local
+    /// network or this Mac is ignored.
+    public mutating func learn(ip: IPAddress, name: String, ttl: UInt32 = 0, now: Date = Date()) -> [String] {
+        var new = [String]()
+        for (id, domains) in lists where domains.covers(name) {
+            guard !SpecialRanges.reserved.contains(ip) else { return [] }
+            if seen[id]?[ip] == nil {
+                new.append(id)
+                if let s = seen[id], s.count >= maxPerList, let oldest = s.min(by: { $0.value.until < $1.value.until })
+                {
+                    seen[id]![oldest.key] = nil
+                }
+            }
+            let until = now.addingTimeInterval(min(max(lifetime, Double(ttl)), 86400))
+            seen[id, default: [:]][ip] = Seen(name: name, until: until)
+        }
+        return new
+    }
+
+    /// Returns true if any address was forgotten.
+    public mutating func prune(now: Date = Date()) -> Bool {
+        var changed = false
+        for (id, ips) in seen {
+            let kept = ips.filter { $0.value.until > now }
+            guard kept.count != ips.count else { continue }
+            changed = true
+            seen[id] = kept.isEmpty ? nil : kept
+        }
+        return changed
+    }
+
+    public var sets: [String: CIDRSet] { seen.mapValues { CIDRSet($0.keys.map { CIDR(host: $0) }) } }
+}
+
 /// Connections seen before their DNS answer was read. A name is only given to
 /// recent ones: later, the same address may belong to another website.
 public struct UnnamedFlows {

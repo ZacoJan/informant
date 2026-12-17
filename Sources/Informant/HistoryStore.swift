@@ -9,14 +9,30 @@
         private var db: OpaquePointer?
         private let queue = DispatchQueue(label: "informant.history")
         private let retentionDays = 7
-        /// Flow ids already stored, since a flow is reported on every state change.
-        private var recorded = Set<UInt64>()
+        /// Flows already stored, as they were then. A flow is reported on every
+        /// state change, and again when the user approves or blocks it.
+        private var recorded = [UInt64: String]()
         private var pruneTimer: DispatchSourceTimer?
+
+        /// Opens the saved history for reading only, for the command line.
+        init(readingOnly: Void) {
+            let path = HistoryStore.directory.appendingPathComponent("history.sqlite").path
+            guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+                sqlite3_close(db)
+                db = nil
+                return
+            }
+            sqlite3_busy_timeout(db, 5000)
+        }
+
+        private static var directory: URL {
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Informant", isDirectory: true)
+        }
 
         /// With `inMemory`, nothing is read from or written to disk.
         init(inMemory: Bool = false) {
-            let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("Informant", isDirectory: true)
+            let dir = HistoryStore.directory
             let path = inMemory ? ":memory:" : dir.appendingPathComponent("history.sqlite").path
             if !inMemory {
                 try? FileManager.default.createDirectory(
@@ -35,6 +51,10 @@
                     id INTEGER, time REAL, app TEXT, app_name TEXT, remote TEXT, port INTEGER, proto TEXT,
                     host TEXT, country TEXT, allowed INTEGER, reason TEXT, bytes_in INTEGER, bytes_out INTEGER)
                 """)
+            // Added later; this does nothing if they are there already.
+            for column in ["list TEXT", "flagged INTEGER", "ended REAL"] {
+                exec("ALTER TABLE flows ADD COLUMN \(column)")
+            }
             exec("CREATE INDEX IF NOT EXISTS flows_time ON flows(time)")
             exec("CREATE INDEX IF NOT EXISTS flows_id ON flows(id)")
             let t = DispatchSource.makeTimerSource(queue: queue)
@@ -44,68 +64,145 @@
             pruneTimer = t
         }
 
-        func record(_ flows: [FlowEvent]) {
-            let candidates = flows.filter { $0.state != .closed }
-            guard !candidates.isEmpty else { return }
+        /// `lists` has the name of each threat list by id.
+        func record(_ flows: [FlowEvent], lists: [String: String]) {
+            guard !flows.isEmpty else { return }
             queue.async { [weak self] in
                 guard let self = self, let db = self.db else { return }
                 if self.recorded.count > 100_000 { self.recorded.removeAll() }
-                let new = candidates.filter { self.recorded.insert($0.id).inserted }
-                guard !new.isEmpty else { return }
-                var stmt: OpaquePointer?
+                var insert: OpaquePointer?
+                var update: OpaquePointer?
+                defer {
+                    sqlite3_finalize(insert)
+                    sqlite3_finalize(update)
+                }
                 // The daemon sends recent connections again whenever the app starts.
-                let sql =
-                    "INSERT INTO flows SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13 WHERE NOT EXISTS (SELECT 1 FROM flows WHERE id = ?1)"
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-                defer { sqlite3_finalize(stmt) }
+                let new =
+                    "INSERT INTO flows (id,time,app,app_name,remote,port,proto,host,country,allowed,reason,bytes_in,bytes_out,list,flagged,ended) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16 WHERE NOT EXISTS (SELECT 1 FROM flows WHERE id = ?1)"
+                let change =
+                    "UPDATE flows SET host = ?8, allowed = ?10, reason = ?11, bytes_in = ?12, bytes_out = ?13, list = ?14, flagged = ?15, ended = ?16 WHERE id = ?1"
+                guard sqlite3_prepare_v2(db, new, -1, &insert, nil) == SQLITE_OK,
+                    sqlite3_prepare_v2(db, change, -1, &update, nil) == SQLITE_OK
+                else { return }
                 self.exec("BEGIN")
-                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-                for f in new {
-                    sqlite3_reset(stmt)
-                    sqlite3_bind_int64(stmt, 1, Int64(bitPattern: f.id))
-                    sqlite3_bind_double(stmt, 2, f.time.timeIntervalSince1970)
-                    sqlite3_bind_text(stmt, 3, f.app.identity, -1, transient)
-                    sqlite3_bind_text(stmt, 4, f.app.displayName, -1, transient)
-                    sqlite3_bind_text(stmt, 5, f.remote.description, -1, transient)
-                    sqlite3_bind_int(stmt, 6, Int32(f.remotePort))
-                    sqlite3_bind_text(stmt, 7, f.proto.rawValue, -1, transient)
-                    if let h = f.hostname {
-                        sqlite3_bind_text(stmt, 8, h, -1, transient)
-                    } else {
-                        sqlite3_bind_null(stmt, 8)
+                for f in flows {
+                    let reason = f.verdict.reason.text(lists: lists)
+                    // Everything about a connection that can change later.
+                    let state = "\(f.state == .closed)|\(reason)|\(f.hostname ?? "")|\(f.verdict.flaggedBy ?? "")"
+                    let before = self.recorded.updateValue(state, forKey: f.id)
+                    guard before != state else { continue }
+                    if before == nil {
+                        self.write(f, reason, lists, with: insert)
+                        // Saved by an earlier run of the app: bring it up to date.
+                        guard sqlite3_changes(db) == 0 else { continue }
                     }
-                    if let c = f.country {
-                        sqlite3_bind_text(stmt, 9, c, -1, transient)
-                    } else {
-                        sqlite3_bind_null(stmt, 9)
-                    }
-                    sqlite3_bind_int(stmt, 10, f.verdict.allowed ? 1 : 0)
-                    sqlite3_bind_text(stmt, 11, f.verdict.reason.label, -1, transient)
-                    sqlite3_bind_int64(stmt, 12, Int64(clamping: f.bytesIn))
-                    sqlite3_bind_int64(stmt, 13, Int64(clamping: f.bytesOut))
-                    sqlite3_step(stmt)
+                    self.write(f, reason, lists, with: update)
                 }
                 self.exec("COMMIT")
             }
         }
 
-        /// Connection counts per destination country over the last `hours`.
-        func countryCounts(hours: Double, completion: @escaping ([String: (allowed: Int, blocked: Int)]) -> Void) {
+        private func write(
+            _ f: FlowEvent, _ reason: String, _ lists: [String: String], with stmt: OpaquePointer?
+        ) {
+            func text(_ i: Int32, _ s: String?) {
+                guard let s = s else {
+                    sqlite3_bind_null(stmt, i)
+                    return
+                }
+                sqlite3_bind_text(stmt, i, s, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_int64(stmt, 1, Int64(bitPattern: f.id))
+            sqlite3_bind_double(stmt, 2, f.time.timeIntervalSince1970)
+            text(3, f.app.identity)
+            text(4, f.app.displayName)
+            text(5, f.remote.description)
+            sqlite3_bind_int(stmt, 6, Int32(f.remotePort))
+            text(7, f.proto.rawValue)
+            text(8, f.hostname)
+            text(9, f.country)
+            sqlite3_bind_int(stmt, 10, f.verdict.allowed ? 1 : 0)
+            text(11, reason)
+            sqlite3_bind_int64(stmt, 12, Int64(clamping: f.bytesIn))
+            sqlite3_bind_int64(stmt, 13, Int64(clamping: f.bytesOut))
+            text(14, f.verdict.threatList.map { lists[$0] ?? $0 })
+            sqlite3_bind_int(stmt, 15, f.verdict.flaggedBy == nil ? 0 : 1)
+            if f.state == .closed {
+                sqlite3_bind_double(stmt, 16, f.time.timeIntervalSince1970)
+            } else {
+                sqlite3_bind_null(stmt, 16)
+            }
+            sqlite3_step(stmt)
+        }
+
+        // MARK: Export
+
+        enum LogScope: String, CaseIterable {
+            case all = "Every connection"
+            case threats = "Only connections to threat lists"
+        }
+
+        /// Writes the connections of the last `hours` to `file`, oldest first, and
+        /// returns how many. Goes row by row, so a long history needs little memory.
+        func exportLog(hours: Double, scope: LogScope, format: LogFormat, to file: FileHandle) throws -> Int {
+            try queue.sync {
+                guard let db = db else { throw ValidationError("The connection history could not be opened.") }
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                let sql =
+                    "SELECT time,ended,app_name,app,remote,port,proto,host,country,allowed,reason,list,flagged,bytes_in,bytes_out FROM flows WHERE time > ?"
+                    + (scope == .threats ? " AND list IS NOT NULL" : "") + " ORDER BY time"
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    throw ValidationError("There is no connection history yet.")
+                }
+                sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970 - hours * 3600)
+                func text(_ i: Int32) -> String? { sqlite3_column_text(stmt, i).map { String(cString: $0) } }
+                var count = 0
+                var chunk = format.header
+                while true {
+                    let step = sqlite3_step(stmt)
+                    if step == SQLITE_DONE { break }
+                    guard step == SQLITE_ROW else { throw ValidationError("The connection history could not be read.") }
+                    chunk += format.line(
+                        LogEntry(
+                            time: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 0)),
+                            ended: sqlite3_column_type(stmt, 1) == SQLITE_NULL
+                                ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1)),
+                            app: text(2) ?? "", appID: text(3) ?? "", ip: text(4) ?? "",
+                            port: Int(sqlite3_column_int(stmt, 5)), proto: text(6) ?? "", host: text(7),
+                            country: text(8), allowed: sqlite3_column_int(stmt, 9) == 1, reason: text(10) ?? "",
+                            list: text(11), flagged: sqlite3_column_int(stmt, 12) == 1,
+                            bytesIn: sqlite3_column_int64(stmt, 13), bytesOut: sqlite3_column_int64(stmt, 14)))
+                    count += 1
+                    if chunk.utf8.count > 1 << 16 {
+                        try file.write(contentsOf: Data(chunk.utf8))
+                        chunk = ""
+                    }
+                }
+                try file.write(contentsOf: Data(chunk.utf8))
+                return count
+            }
+        }
+
+        /// Connections over the last `hours`, by place on the map and who decided.
+        func placeCounts(hours: Double, geo: GeoNames, completion: @escaping ([MapPlace: DecisionCounts]) -> Void) {
             queue.async { [weak self] in
-                var out: [String: (allowed: Int, blocked: Int)] = [:]
+                var out: [MapPlace: DecisionCounts] = [:]
                 guard let db = self?.db else { return onMainRunLoop { completion(out) } }
                 var stmt: OpaquePointer?
                 let sql =
-                    "SELECT country, allowed, COUNT(*) FROM flows WHERE time > ? AND country IS NOT NULL GROUP BY country, allowed"
+                    "SELECT remote, country, allowed, reason, COUNT(*) FROM flows WHERE time > ? AND country IS NOT NULL GROUP BY remote, country, allowed, reason"
                 if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                     sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970 - hours * 3600)
+                    func text(_ i: Int32) -> String { sqlite3_column_text(stmt, i).map { String(cString: $0) } ?? "" }
                     while sqlite3_step(stmt) == SQLITE_ROW {
-                        guard let c = sqlite3_column_text(stmt, 0) else { continue }
-                        let code = String(cString: c)
-                        let n = Int(sqlite3_column_int64(stmt, 2))
-                        var e = out[code] ?? (0, 0)
-                        if sqlite3_column_int(stmt, 1) == 1 { e.allowed += n } else { e.blocked += n }
-                        out[code] = e
+                        guard let ip = IPAddress(text(0)), let place = geo.locate(ip, country: text(1)) else {
+                            continue
+                        }
+                        let d = Decision(allowed: sqlite3_column_int(stmt, 2) == 1, label: text(3))
+                        out[place, default: DecisionCounts()][d] += Int(sqlite3_column_int64(stmt, 4))
                     }
                 }
                 sqlite3_finalize(stmt)
@@ -113,7 +210,36 @@
             }
         }
 
-        /// Runs on `queue`, from the hourly timer.
+        /// What apps were connected to in the last 7 days, apart from connections
+        /// that a threat list already caught. Latest first. Any program of this
+        /// user can change the file, and this goes to the daemon, so check it.
+        func contacts(completion: @escaping ([PastContact]) -> Void) {
+            queue.async { [weak self] in
+                var out = [PastContact]()
+                var stmt: OpaquePointer?
+                let sql =
+                    "SELECT app_name, app, remote, host, MAX(time), COUNT(*) FROM flows WHERE time > ? AND allowed = 1 AND list IS NULL GROUP BY app, remote, host ORDER BY MAX(time) DESC LIMIT 100000"
+                if let db = self?.db, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970 - 7 * 86400)
+                    func text(_ i: Int32) -> String? { sqlite3_column_text(stmt, i).map { String(cString: $0) } }
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        guard let ip = text(2).flatMap({ IPAddress($0) }) else { continue }
+                        out.append(
+                            PastContact(
+                                app: AppInfo.cleanName(text(0) ?? "", limit: 64),
+                                appID: AppInfo.cleanName(text(1) ?? "", limit: 1024),
+                                address: SeenAddress(ip: ip, host: text(3).flatMap(Domain.normalize)),
+                                last: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4)),
+                                count: Int(sqlite3_column_int64(stmt, 5))))
+                    }
+                }
+                sqlite3_finalize(stmt)
+                let contacts = out
+                DispatchQueue.main.async { completion(contacts) }
+            }
+        }
+
+        /// Deletes what is too old. Runs on `queue`, from the hourly timer.
         private func prune() {
             guard let db = db else { return }
             var stmt: OpaquePointer?
@@ -127,6 +253,9 @@
         func clear() {
             queue.async { [weak self] in
                 self?.exec("DELETE FROM flows")
+                // Otherwise the old rows stay in the file until they are overwritten.
+                self?.exec("VACUUM")
+                self?.exec("PRAGMA wal_checkpoint(TRUNCATE)")
             }
         }
 

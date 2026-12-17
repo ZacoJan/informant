@@ -27,12 +27,16 @@
         private struct LoadedList {
             var set: CIDRSet
             var asns: [UInt32]
+            var domains: DomainSet
+            var use: ListUse
+            /// The last day of the entry that expires first.
+            var firstExpiry: String?
         }
-        /// The lists that are on, and the addresses each covers, including
-        /// those of the networks it names. The others stay on disk.
+        /// The lists that are on. The others stay on disk.
         private var lists: [String: LoadedList] = [:]
+        /// The addresses each list covers, including those of the networks it names.
         private var feedSets: [String: CIDRSet] = [:]
-        /// Address ranges of networks blocked by number, by the user or a list.
+        /// Address ranges of the networks that the user or a list names by number.
         private var networkRanges: [UInt32: ASNetwork] = [:]
         private var networkSets: [UInt32: CIDRSet] = [:]
         private var networksUpdated: Date?
@@ -55,8 +59,8 @@
             var countedOut: UInt64 = 0
         }
         private var flows: [String: Tracked] = [:]
-        /// Totals by country since the daemon started.
-        private var live: [String: PlaceTraffic] = [:]
+        /// What the live map shows.
+        private var live = ActiveTraffic()
         private var recent = Ring<FlowEvent>(capacity: 4096)
         private var recentlyClosed = RecentKeys(capacity: 4096)
         private var outbox: [FlowEvent] = []
@@ -79,6 +83,7 @@
         private var failClosedDeadline: Date?
         private var policyDirty = false
         private var domainAddresses = DomainAddresses()
+        private var listedNames = ListedNames()
         private var lastForcedFeedRefresh: Date?
         private var timers: [DispatchSourceTimer] = []
 
@@ -101,8 +106,8 @@
             rebuildCountries()
             rebuildPolicy(now: true)
 
-            dnsHelper = DNSHelperSupervisor(queue: Daemon.queue) { [weak self] ip, ttl, name in
-                self?.dnsRecord(ip: ip, ttl: ttl, name: name)
+            dnsHelper = DNSHelperSupervisor(queue: Daemon.queue) { [weak self] records in
+                self?.dnsRecords(records)
             }
             dnsHelper.run(interfaces: network.interfaces)
 
@@ -209,8 +214,25 @@
                     networksTried = .distantPast
                     refreshNetworks()
 
-                case .importList(let name, let text, let allow):
-                    try importList(name: name, text: text, allow: allow)
+                case .importList(let name, let text, let use):
+                    try importList(name: name, text: text, use: use)
+
+                case .extendList(let id, let text):
+                    try extendList(id: id, text: text)
+
+                case .listText(let id):
+                    return .listText(String(decoding: try savedText(id), as: UTF8.self))
+
+                case .changeEntries(let id, let entries, let change):
+                    let all = FeedParser.parse(String(decoding: try savedText(id), as: UTF8.self))
+                        .changed(Set(entries), change)
+                    guard all.count > 0 else {
+                        throw ValidationError("That would leave the list empty. Remove the whole list instead.")
+                    }
+                    try saveEntries(all, of: id)
+
+                case .matchLists(let seen):
+                    return .listMatches(try matches(seen))
 
                 case .exportBackup(let settings, let rules):
                     return .backup(try backup(settings: settings, rules: rules))
@@ -222,7 +244,7 @@
                     return .statistics(stats.summary(hours: hours))
 
                 case .liveTraffic:
-                    return .liveTraffic(live)
+                    return .liveTraffic(live.totals(now: ProcessInfo.processInfo.systemUptime))
 
                 case .clearStatistics:
                     stats = TrafficStats()
@@ -361,9 +383,14 @@
                 let destKey = "\(e.app.pid)|\(hostname.map(Domain.registrable) ?? ip.description)"
                 if self.allowOnce[destKey] != nil { return }
                 if self.config.settles(app: e.app.identity, ip: ip, hostname: hostname, country: e.country) { return }
+                let v = self.policy.evaluate(
+                    app: e.app.identity, hostname: hostname, ip: ip, port: e.remotePort, proto: e.proto)
+                // Its name may have turned out to be on a list.
+                if self.isSettledByList(v) { return }
                 let req = PromptRequest(
                     app: e.app, remote: ip, remotePort: e.remotePort, proto: e.proto,
-                    hostname: hostname, country: e.country, held: !e.verdict.allowed)
+                    hostname: hostname, country: e.country, held: !e.verdict.allowed,
+                    flaggedBy: v.flaggedBy.map { self.config.settings.listNames[$0] ?? $0 })
                 if let until = self.snoozed[req.coalescingKey], until > Date() { return }
                 guard !self.prompts.contains(where: { $0.coalescingKey == req.coalescingKey }) else { return }
                 if self.prompts.count >= 50 { self.prompts.removeFirst() }
@@ -446,6 +473,8 @@
                 }
                 let app = identity.info(pid: s.pid, fallbackName: s.processName)
                 let hostname = dns.name(for: s.remote)
+                // The app may use an older DNS answer, from before the list was turned on.
+                if let h = hostname { learnListed([DNSRecord(ip: s.remote.unmapped, name: h)]) }
                 let ev = FlowEvent(
                     id: nextFlowID, time: Date(), app: app, proto: s.proto, localPort: s.localPort,
                     remote: s.remote, remotePort: s.remotePort, hostname: hostname,
@@ -535,7 +564,7 @@
             stats.record(
                 app: e.app, place: TrafficStats.place(country: e.country, ip: e.remote), port: e.remotePort,
                 proto: e.proto, TrafficCounter(connections: 1, blocked: e.verdict.allowed ? 0 : 1))
-            if !e.verdict.allowed, let c = e.country { live[c, default: PlaceTraffic()].blocked += 1 }
+            if !e.verdict.allowed { addLive(e) { $0.blocked += 1 } }
             count(&t)
         }
 
@@ -549,12 +578,18 @@
             stats.record(
                 app: e.app, place: TrafficStats.place(country: e.country, ip: e.remote), port: e.remotePort,
                 proto: e.proto, new)
-            if e.verdict.allowed, let c = e.country {
-                live[c, default: PlaceTraffic()].bytesIn &+= new.bytesIn
-                live[c, default: PlaceTraffic()].bytesOut &+= new.bytesOut
+            if e.verdict.allowed {
+                addLive(e) {
+                    $0.bytesIn &+= new.bytesIn
+                    $0.bytesOut &+= new.bytesOut
+                }
             }
             t.countedIn = max(t.countedIn, e.bytesIn)
             t.countedOut = max(t.countedOut, e.bytesOut)
+        }
+
+        private func addLive(_ e: FlowEvent, _ change: (inout PlaceTraffic) -> Void) {
+            live.add(e.remote.unmapped, country: e.country, now: ProcessInfo.processInfo.systemUptime, change)
         }
 
         private func loadStatistics() {
@@ -599,30 +634,53 @@
 
         // MARK: DNS
 
-        private func dnsRecord(ip rawIP: IPAddress, ttl: UInt32, name: String) {
-            let ip = rawIP.unmapped
-            dns.insert(ip: ip, name: name)
-            nameRecentFlows(to: ip, name)
-            guard domainAddresses.learn(ip: ip, name: name) else { return }
-            var block = false, allow = false
+        /// Each answer can need pf, so those that arrive together share one
+        /// pfctl call per table.
+        private func dnsRecords(_ records: [DNSRecord]) {
+            for r in records { dns.insert(ip: r.ip, name: r.name) }
+            learnListed(records)
+            var block = [IPAddress](), allow = [IPAddress]()
+            var changed = false
             let rules = config.effectiveRules
-            for r in rules where !r.isAppOnly {
-                guard case .domain(let d) = r.target, Domain.matches(host: name, domain: d) else { continue }
-                if r.action == .block { block = true } else { allow = true }
-            }
-            guard block || allow else {
-                // App rules match the name at once; this adds the address too.
-                let forApp = rules.contains {
-                    $0.isAppOnly && $0.target != .any && $0.matches(ip: ip, hostname: name)
+            for r in records where domainAddresses.learn(ip: r.ip, name: r.name) {
+                for rule in rules {
+                    guard case .domain(let d) = rule.target, Domain.matches(host: r.name, domain: d) else { continue }
+                    changed = true
+                    // Rules for one app match the name at once; the rebuild adds the address.
+                    if rule.isAppOnly { continue }
+                    if rule.action == .block { block.append(r.ip) } else { allow.append(r.ip) }
                 }
-                if forApp { rebuildPolicy(now: false) }
-                return
             }
             // The app connects as soon as it gets this answer, so add the address
             // to pf right away, then rebuild the full policy.
             if !config.panic {
-                if allow { pf.addToTable(PFCompiler.Table.allow, ip) }
-                if block { pf.addToTable(PFCompiler.Table.block, ip) }
+                pf.addToTable(PFCompiler.Table.allow, allow)
+                pf.addToTable(PFCompiler.Table.block, block)
+            }
+            for r in records { nameRecentFlows(to: r.ip, r.name) }
+            if changed { rebuildPolicy(now: false) }
+        }
+
+        /// If a name is on a list, applies the list to its address at once: the
+        /// app connects as soon as it has the DNS answer.
+        private func learnListed(_ records: [DNSRecord]) {
+            var block = [IPAddress](), allow = [IPAddress]()
+            var changed = false
+            for r in records {
+                for id in listedNames.learn(ip: r.ip, name: r.name, ttl: r.ttl) {
+                    changed = true
+                    switch config.settings.use(of: id) {
+                    case .allow: allow.append(r.ip)
+                    case .block: block.append(r.ip)
+                    case .flag: break
+                    }
+                }
+            }
+            guard changed else { return }
+            policy.setListNames(listedNames.sets, config.settings)
+            if !config.panic {
+                pf.addToTable(PFCompiler.Table.allowListNames, allow)
+                pf.addToTable(PFCompiler.Table.feedNames, block)
             }
             rebuildPolicy(now: false)
         }
@@ -648,6 +706,10 @@
             where p.hostname == nil && p.remote.unmapped == ip && now.timeIntervalSince(p.created) <= unnamed.window {
                 var named = p
                 named.hostname = name
+                let flaggedBy = policy.evaluate(
+                    app: p.app.identity, hostname: name, ip: p.remote, port: p.remotePort, proto: p.proto
+                ).flaggedBy
+                named.flaggedBy = flaggedBy.map { config.settings.listNames[$0] ?? $0 }
                 // Already asking this app about the same website, or a rule covers it.
                 if prompts.contains(where: { $0.id != p.id && $0.coalescingKey == named.coalescingKey })
                     || config.settles(app: p.app.identity, ip: p.remote, hostname: name, country: p.country)
@@ -681,6 +743,7 @@
             let inputs = PolicyInputs(
                 config: current, dynamicEssentials: network.essentials, resolutions: domainAddresses.resolutions,
                 countrySets: countrySets, networkSets: networkSets, feedSets: feedSets,
+                listNameSets: listedNames.sets,
                 temporaryAllow: Array(tempAllow.keys), vpnInterfaces: network.vpnInterfaces)
             policy = inputs.build()
             pf.apply(policy)
@@ -689,10 +752,14 @@
             resolvePrompts {
                 let v = policy.evaluate(
                     app: $0.app.identity, hostname: $0.hostname, ip: $0.remote, port: $0.remotePort, proto: $0.proto)
-                switch v.reason {
-                case .allowList, .country, .network, .feed: return true
-                default: return false
-                }
+                return isSettledByList(v)
+            }
+        }
+
+        private func isSettledByList(_ v: Verdict) -> Bool {
+            switch v.reason {
+            case .allowList, .country, .network, .feed: return true
+            default: return false
             }
         }
 
@@ -769,7 +836,9 @@
             c = try c.validated()
             try FileSecurity.writeAtomically(try IPC.encode(c), to: Paths.config)
             let countriesChanged = c.settings.blockedCountries != config.settings.blockedCountries
-            let listsChanged = c.settings.enabledFeeds != config.settings.enabledFeeds
+            let listsChanged =
+                c.settings.enabledFeeds != config.settings.enabledFeeds
+                || c.settings.customFeeds != config.settings.customFeeds
             config = c
             if countriesChanged { rebuildCountries() }
             if listsChanged { loadLists() }
@@ -801,7 +870,7 @@
         /// Reads lists that were turned on, and lets go of those turned off.
         private func loadLists() {
             let enabled = Set(config.settings.enabledFeeds)
-            lists = lists.filter { enabled.contains($0.key) }
+            lists = lists.filter { enabled.contains($0.key) && $0.value.use == savedUse($0.key) }
             feedStatus = feedStatus.filter { enabled.contains($0.key) }
             feedsTried = feedsTried.filter { enabled.contains($0.key) }
             for id in enabled where lists[id] == nil {
@@ -812,11 +881,24 @@
             rebuildListSets()
         }
 
-        private func setList(_ list: FeedParseResult, for id: String, updated: Date?) {
-            lists[id] = LoadedList(set: CIDRSet(list.entries), asns: list.asns)
+        /// Allow lists may name shared services. For the others it makes no
+        /// difference here whether they block or only flag.
+        private func savedUse(_ id: String) -> ListUse {
+            config.settings.use(of: id) == .allow ? .allow : .block
+        }
+
+        private func setList(_ all: FeedParseResult, for id: String, updated: Date?) {
+            let use = savedUse(id)
+            let allowed = use == .allow ? all : all.forBlocking()
+            let list = allowed.current()
+            lists[id] = LoadedList(
+                set: CIDRSet(list.entries), asns: list.asns, domains: DomainSet(list.domains), use: use,
+                firstExpiry: list.firstExpiry)
             feedStatus[id] = FeedStatus(
                 id: id, lastUpdated: updated, entries: list.count, error: nil,
-                networks: list.asns.isEmpty ? nil : list.asns.count)
+                networks: list.asns.isEmpty ? nil : list.asns.count,
+                domains: list.domains.isEmpty ? nil : list.domains.count,
+                expired: allowed.count == list.count ? nil : allowed.count - list.count)
         }
 
         /// Puts together what each list blocks: its addresses and those of its networks.
@@ -835,6 +917,10 @@
                 } else if feedStatus[id]?.error == tooMuch {
                     feedStatus[id]?.error = nil
                 }
+            }
+            listedNames.setLists(lists.filter { feedSets[$0.key] != nil }.mapValues(\.domains))
+            for t in flows.values {
+                if let h = t.event.hostname { _ = listedNames.learn(ip: t.event.remote.unmapped, name: h) }
             }
         }
 
@@ -855,23 +941,75 @@
                 }
         }
 
-        private func importList(name: String, text: String, allow: Bool) throws {
-            let list = try usableList(text)
+        private func importList(name: String, text: String, use: ListUse) throws {
+            let list = try usableList(text, allow: use == .allow)
             let title = AppInfo.cleanName(name.trimmingCharacters(in: .whitespacesAndNewlines), limit: 64)
             var feed = FeedSource(
                 importedAs: title.isEmpty ? "My list" : title, info: "Imported. Never changes by itself.")
-            feed.isAllowList = allow
+            feed.isAllowList = use == .allow
             try FileSecurity.writeAtomically(Data(list.text.utf8), to: listPath(feed.id))
             do {
                 try mutateConfig {
                     $0.settings.customFeeds.append(feed)
                     $0.settings.enabledFeeds.append(feed.id)
+                    if use == .flag { $0.settings.flagOnly.append(feed.id) }
                 }
             } catch {
                 removeOldLists()
                 throw error
             }
             refreshNetworks()
+            server?.broadcast(.feeds(feedStatuses()))
+        }
+
+        private func extendList(id: String, text: String) throws {
+            let saved = try savedText(id)
+            // Checks the new part first, so that a paste without addresses is an error.
+            let allow = savedUse(id) == .allow
+            let new = try usableList(text, allow: allow)
+            try saveEntries(FeedParser.parse(String(decoding: saved, as: UTF8.self)).adding(new), of: id)
+        }
+
+        /// The saved entries of one of the user's own lists.
+        private func savedText(_ id: String) throws -> Data {
+            guard config.settings.customFeeds.contains(where: { $0.id == id && $0.isImported }),
+                let saved = FileManager.default.contents(atPath: listPath(id))
+            else { throw ValidationError("That list no longer exists.") }
+            return saved
+        }
+
+        private func saveEntries(_ list: FeedParseResult, of id: String) throws {
+            let all = try usableList(list.text, allow: savedUse(id) == .allow)
+            try FileSecurity.writeAtomically(Data(all.text.utf8), to: listPath(id))
+            guard config.settings.enabledFeeds.contains(id) else { return }
+            setList(all, for: id, updated: Date())
+            rebuildListSets()
+            rebuildPolicy(now: true)
+            refreshNetworks()
+            server?.broadcast(.feeds(feedStatuses()))
+        }
+
+        private func matches(_ seen: [SeenAddress]) throws -> [String: [Int]] {
+            guard seen.count <= SeenAddress.maxPerRequest else { throw ValidationError("too many addresses") }
+            var out: [String: [Int]] = [:]
+            for (id, set) in feedSets where config.settings.use(of: id) != .allow {
+                let domains = lists[id]?.domains ?? DomainSet()
+                let found = seen.indices.filter { i in
+                    set.contains(seen[i].ip.unmapped) || seen[i].host.map(domains.covers) == true
+                }
+                if !found.isEmpty { out[id] = found }
+            }
+            return out
+        }
+
+        /// Reads lists again in which an entry's last day is over.
+        private func dropExpired() {
+            let today = EntryNote.day()
+            let due = lists.filter { $0.value.firstExpiry.map { $0 < today } ?? false }.keys
+            guard !due.isEmpty else { return }
+            for id in due { lists[id] = nil }
+            loadLists()
+            rebuildPolicy(now: false)
             server?.broadcast(.feeds(feedStatuses()))
         }
 
@@ -899,7 +1037,7 @@
         private func importBackup(_ raw: Backup, replaceRules: Bool) throws {
             let b = try raw.checked().withFreshListIDs()
             let lists = try (b.lists ?? []).map { saved -> (id: String, text: String) in
-                (saved.id, try usableList(saved.text).text)
+                (saved.id, try usableList(saved.text, allow: b.settings?.use(of: saved.id) == .allow).text)
             }
             let old = config.settings
             let confirm = b.settings?.enforcement == .failClosed
@@ -918,12 +1056,17 @@
             if b.settings != nil { settingsChanged(from: old, confirm: confirm) }
         }
 
-        /// Reads a list from a file, and refuses it if it covers too much.
-        private func usableList(_ text: String) throws -> FeedParseResult {
-            let list = FeedParser.parse(text)
+        /// Reads an imported list. Refuses it if it is empty, too long or covers too much.
+        private func usableList(_ text: String, allow: Bool) throws -> FeedParseResult {
+            let parsed = FeedParser.parse(text)
+            let list = allow ? parsed : parsed.forBlocking()
             switch FeedSanity.check(newCount: list.count, previousCount: nil, set: CIDRSet(list.entries)) {
             case .reject(let why): throw ValidationError(why)
-            case .accept: return list
+            case .accept:
+                guard list.notes.isEmpty || list.text.utf8.count <= Backup.maxListBytes else {
+                    throw ValidationError("This list is too large with its notes. Use shorter ones, or none.")
+                }
+                return list
             }
         }
 
@@ -1010,13 +1153,13 @@
                 let last = feedStatus[feed.id]?.lastUpdated ?? .distantPast
                 // Every 12 to 13 hours, so installs don't all fetch at once.
                 let interval = FeedCatalog.refreshInterval + Double(abs(feed.id.hashValue % 3600))
-                // After a failure, wait: some publishers block Macs that ask too often.
+                // After a failure, wait: some publishers block clients that ask too often.
                 let tried = feedsTried[feed.id] ?? .distantPast
                 guard force || (Date().timeIntervalSince(last) > interval && Date().timeIntervalSince(tried) > 3000)
                 else { continue }
                 feedsTried[feed.id] = Date()
                 feedsInFlight.insert(feed.id)
-                let previous = feedStatus[feed.id]?.entries
+                let previous = feedStatus[feed.id]
                 downloads.addOperation { [weak self] in
                     let outcome = Result { try FeedFetcher.fetch(feed) }
                     Daemon.queue.async { self?.finishFeed(feed, previous: previous, outcome) }
@@ -1024,7 +1167,7 @@
             }
         }
 
-        private func finishFeed(_ feed: FeedSource, previous: Int?, _ outcome: Result<FeedParseResult, Error>) {
+        private func finishFeed(_ feed: FeedSource, previous: FeedStatus?, _ outcome: Result<FeedParseResult, Error>) {
             feedsInFlight.remove(feed.id)
             // Removed or turned off while it was downloading.
             guard config.settings.allFeeds.contains(feed), config.settings.enabledFeeds.contains(feed.id) else {
@@ -1034,9 +1177,15 @@
             switch outcome {
             case .failure(let e):
                 status.error = "\(e)"
-            case .success(let r):
+            case .success(let all):
+                var r = savedUse(feed.id) == .allow ? all : all.forBlocking()
+                // Notes are for lists the user keeps. Others come with thousands.
+                r.notes = [:]
+                // Older versions did not save domains, so the first
+                // download that has them may be much larger.
+                let firstDomains = !r.domains.isEmpty && previous?.domains == nil
                 switch FeedSanity.check(
-                    newCount: r.count, previousCount: previous, set: CIDRSet(r.entries))
+                    newCount: r.count, previousCount: firstDomains ? nil : previous?.entries, set: CIDRSet(r.entries))
                 {
                 case .reject(let why):
                     status.error = "update refused, keeping previous list: \(why)"
@@ -1067,7 +1216,8 @@
             allowOnce = allowOnce.filter { $0.value > now }
             snoozed = snoozed.filter { $0.value > now }
             unnamed.prune(now: now)
-            if domainAddresses.prune(now: now) { rebuildPolicy(now: false) }
+            let domainsChanged = domainAddresses.prune(now: now)
+            if listedNames.prune(now: now) || domainsChanged { rebuildPolicy(now: false) }
             // Unanswered prompts expire. In fail-open mode the connection continues.
             let expired = prompts.filter { now.timeIntervalSince($0.created) > 120 }
             for p in expired {
@@ -1076,6 +1226,7 @@
             }
             prompts.removeAll { now.timeIntervalSince($0.created) > 120 }
             if tempAllow.count + tempRules.count != before { rebuildPolicy(now: false) }
+            dropExpired()
             pf.verify()
             // Loads them again if pf was unavailable or refused them; otherwise a no-op.
             pf.applyOverrides(Array(overrides.values))

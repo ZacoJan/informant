@@ -74,8 +74,8 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
     public var id: UUID
     public var action: RuleAction
     public var target: RuleTarget
-    /// The app the rule was made for. Unless `appOnly` is set, a block still
-    /// applies to every app, and this only stops prompts for this app.
+    /// The app the rule was made for. Unless `appOnly` is set, the rule still
+    /// applies to every app. See also `effectiveRules`.
     public var appIdentity: String?
     /// The rule affects this app's connections and no others.
     public var appOnly: Bool?
@@ -199,6 +199,15 @@ public struct FeedSource: Hashable, Codable, Identifiable, Sendable {
     }
 }
 
+/// What a list does with its addresses and domains.
+public enum ListUse: String, Codable, CaseIterable, Sendable {
+    case block
+    /// Marks connections to them, and lets them through.
+    case flag
+    /// Opens them for every app.
+    case allow
+}
+
 public struct Settings: Hashable, Codable, Sendable {
     public var mode: PromptMode = .ask
     public var enforcement: Enforcement = .failOpen
@@ -225,6 +234,14 @@ public struct Settings: Hashable, Codable, Sendable {
     public var blockedASNs: [UInt32] {
         get { blockedNetworks ?? [] }
         set { blockedNetworks = newValue.isEmpty ? nil : newValue }
+    }
+
+    /// Optional for the same reason.
+    private var flagOnlyLists: [String]?
+    /// Lists that mark connections and do not block them.
+    public var flagOnly: [String] {
+        get { flagOnlyLists ?? [] }
+        set { flagOnlyLists = newValue.isEmpty ? nil : newValue }
     }
 
     public init() {}
@@ -254,6 +271,8 @@ public struct Settings: Hashable, Codable, Sendable {
         for id in s.enabledFeeds where !builtIn.contains(id) && !custom.contains(id) {
             throw ValidationError("unknown feed: \(id)")
         }
+        let canFlag = builtIn.union(s.customFeeds.filter { !$0.isAllowList }.map(\.id))
+        s.flagOnly = Set(flagOnly).intersection(canFlag).sorted()
         for n in blockedASNs where !ASN.isPublic(n) { throw ValidationError("AS\(n) is not a public network") }
         s.blockedASNs = Set(blockedASNs).sorted()
         guard s.blockedASNs.count <= Settings.maxBlockedASNs else { throw ValidationError("too many blocked networks") }
@@ -270,6 +289,16 @@ public struct Settings: Hashable, Codable, Sendable {
     }
 
     public var allFeeds: [FeedSource] { FeedCatalog.builtIn + customFeeds }
+
+    public func use(of id: String) -> ListUse {
+        if customFeeds.contains(where: { $0.id == id && $0.isAllowList }) { return .allow }
+        return flagOnly.contains(id) ? .flag : .block
+    }
+
+    /// The name of every list by its id.
+    public var listNames: [String: String] {
+        Dictionary(allFeeds.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+    }
 }
 
 public struct Config: Codable, Equatable, Sendable {
@@ -287,8 +316,8 @@ public struct Config: Codable, Equatable, Sendable {
     public init() {}
 
     /// True if a rule or the country blocklist already settles what happens to
-    /// this connection, so there is nothing to ask. Blocks settle it for every
-    /// app, unless they were made for one app only.
+    /// this connection, so there is nothing to ask. A rule settles it for
+    /// every app, unless it covers one app only.
     public func settles(app: String, ip: IPAddress, hostname: String?, country: String?) -> Bool {
         if let c = country, settings.blockedCountries.contains(c) { return true }
         return effectiveRules.contains {

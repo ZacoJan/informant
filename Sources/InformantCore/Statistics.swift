@@ -121,7 +121,7 @@ public struct TrafficStats: Sendable {
         unsaved.insert(h / 24)
     }
 
-    /// Puts back a saved day. Anything counted since is kept.
+    /// Puts back a saved day, unless something was already counted for it.
     public mutating func load(day: Int, _ saved: Day) {
         guard days[day] == nil, saved.hours.keys.allSatisfy({ $0 / 24 == day }),
             saved.hours.values.allSatisfy(\.isPlausible)

@@ -70,8 +70,21 @@ public struct MapColors: Hashable, Codable, Sendable {
         public var source: HexColor { from ?? to.lighter(0.4) }
     }
 
-    public static let defaultInbound = HexColor(hex: "#1f9d4d")!
-    public static let defaultOutbound = HexColor(hex: "#dc3a34")!
+    public static let defaultInbound = HexColor(hex: "#8e44c9")!
+    public static let defaultOutbound = HexColor(hex: "#2f7de1")!
+
+    /// Red and green say only whether a connection was blocked or approved.
+    public static let approved = HexColor(hex: "#1f9d55")!
+    public static let unasked = HexColor(hex: "#2f7de1")!
+    public static let blocked = HexColor(hex: "#d9363e")!
+
+    public static func color(_ d: Decision) -> HexColor {
+        switch d {
+        case .approved: return approved
+        case .unasked: return unasked
+        case .blocked: return blocked
+        }
+    }
 
     public var mode = Mode.direction
     public var inbound = MapColors.defaultInbound
@@ -90,11 +103,19 @@ public struct MapColors: Hashable, Codable, Sendable {
         return direction == .inbound ? inbound : outbound
     }
 
-    /// The colour of a connection on the map. Nil if it is not on the map.
-    public func color(of e: FlowEvent) -> HexColor? { e.country.map { color(e.mainDirection, country: $0) } }
+    /// The colour of a connection's arrow. Nil if it was allowed and its country is unknown.
+    public func arrow(of e: FlowEvent) -> HexColor? {
+        guard e.verdict.allowed else { return MapColors.blocked }
+        return e.country.map { color(e.mainDirection, country: $0) }
+    }
 
-    /// The colour of the country's dot, if it has one of its own.
-    public func dot(country: String) -> HexColor? { mode == .country ? countries[country]?.to : nil }
+    /// Replaces the direction colours of earlier versions (green and red),
+    /// unless the user picked others.
+    public mutating func updateOldDefaults() {
+        guard inbound.hex == "#1f9d4d", outbound.hex == "#dc3a34" else { return }
+        inbound = MapColors.defaultInbound
+        outbound = MapColors.defaultOutbound
+    }
 
     /// Sets one colour of a country and starts using country colours.
     public mutating func set(_ color: HexColor, _ direction: TrafficDirection, country: String) {

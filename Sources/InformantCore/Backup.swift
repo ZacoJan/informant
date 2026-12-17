@@ -138,6 +138,7 @@ public struct Backup: Codable, Equatable, Sendable {
             s.customFeeds[i].id = id
         }
         s.enabledFeeds = s.enabledFeeds.map { new[$0] ?? $0 }
+        s.flagOnly = s.flagOnly.map { new[$0] ?? $0 }
         var b = self
         b.settings = s
         b.lists = lists?.map { SavedList(id: new[$0.id] ?? $0.id, text: $0.text) }
@@ -164,12 +165,15 @@ public struct Backup: Codable, Equatable, Sendable {
         return out
     }
 
-    /// The parts that let more through, or that contact a website.
+    /// The parts that let more through, contact a website or could cut off the network.
     public var warnings: [String] {
         var out = [String]()
         if let s = settings {
             for f in s.customFeeds where f.isAllowList && s.enabledFeeds.contains(f.id) {
                 out.append("Opens every address on the list \"\(f.name)\" for all apps.")
+            }
+            for f in s.allFeeds where s.enabledFeeds.contains(f.id) && s.flagOnly.contains(f.id) {
+                out.append("Only flags what is on the list \"\(f.name)\" and doesn't block it.")
             }
             let hosts = Set(
                 s.customFeeds.filter { s.enabledFeeds.contains($0.id) }.compactMap { URL(string: $0.url)?.host })

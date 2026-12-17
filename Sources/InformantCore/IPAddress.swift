@@ -174,7 +174,7 @@ public struct IPAddress: Hashable, Comparable, Codable, CustomStringConvertible,
         var all: [UInt16]
         if halves.count == 2 {
             guard let head = groups(halves[0]), let tail = groups(halves[1]) else { return nil }
-            // An IPv4 tail is only valid after "::".
+            // An IPv4 part must come last, so never before "::".
             if halves[0].contains(".") { return nil }
             guard head.count + tail.count <= 7 else { return nil }
             all = head + Array(repeating: 0, count: 8 - head.count - tail.count) + tail

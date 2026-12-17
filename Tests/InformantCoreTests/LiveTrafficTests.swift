@@ -4,14 +4,17 @@ import XCTest
 
 final class LiveTrafficTests: XCTestCase {
     private func key(_ c: String, _ d: TrafficDirection, blocked: Bool = false) -> LiveLanes.Key {
-        LiveLanes.Key(country: c, direction: d, blocked: blocked)
+        LiveLanes.Key(place: LiveTrafficTests.place(c), direction: d, blocked: blocked)
     }
+    private static func place(_ c: String) -> MapPlace { MapPlace(country: c, lon: 0, lat: 0) }
 
     func testLanesFollowTheTraffic() {
         var l = LiveLanes()
-        l.update(["US": PlaceTraffic(bytesIn: 5_000_000)], now: 0)
+        l.update(["US": PlaceTraffic(bytesIn: 5_000_000)], now: 0) { a, _ in Self.place(a) }
         XCTAssertTrue(l.isIdle(now: 1), "what moved before the map opened is not live")
-        l.update(["US": PlaceTraffic(bytesIn: 7_000_000, bytesOut: 2000), "RU": PlaceTraffic(blocked: 1)], now: 2)
+        l.update(["US": PlaceTraffic(bytesIn: 7_000_000, bytesOut: 2000), "RU": PlaceTraffic(blocked: 1)], now: 2) {
+            a, _ in Self.place(a)
+        }
         let f = l.frame(now: 3)
         XCTAssertEqual(
             Set(f.map(\.key)),
@@ -19,10 +22,18 @@ final class LiveTrafficTests: XCTestCase {
         let widths = Dictionary(uniqueKeysWithValues: f.map { ($0.key, $0.width) })
         XCTAssertGreaterThan(widths[key("US", .inbound)]!, widths[key("US", .outbound)]! + 3)
         for lane in f { XCTAssertTrue((0...1).contains(lane.progress ?? 0) && (0...1).contains(lane.opacity)) }
-        l.update(["US": PlaceTraffic(bytesIn: 7_000_000, bytesOut: 2000), "RU": PlaceTraffic(blocked: 1)], now: 4)
+        l.update(["US": PlaceTraffic(bytesIn: 7_000_000, bytesOut: 2000), "RU": PlaceTraffic(blocked: 1)], now: 4) {
+            a, _ in Self.place(a)
+        }
         XCTAssertFalse(l.isIdle(now: 4.5))
         XCTAssertTrue(l.isIdle(now: 12), "quiet lanes stop")
         XCTAssertTrue(l.frame(now: 12).isEmpty)
+    }
+
+    func testLanesAreDrawnInAFixedOrder() {
+        let open = key("US", .outbound), blocked = key("US", .outbound, blocked: true)
+        XCTAssertTrue(open.order < blocked.order)
+        XCTAssertFalse(blocked.order < open.order)
     }
 
     func testSteadyTrafficNeverStopsAndWidthIsSmooth() {
@@ -33,7 +44,7 @@ final class LiveTrafficTests: XCTestCase {
             let now = Double(step) / 10
             if step % 20 == 0 {
                 total += step % 40 == 0 ? 1_000 : 20_000_000
-                l.update(["DE": PlaceTraffic(bytesIn: total)], now: now)
+                l.update(["DE": PlaceTraffic(bytesIn: total)], now: now) { a, _ in Self.place(a) }
             }
             guard step >= 40 else { continue }
             let f = l.frame(now: now)
@@ -46,18 +57,18 @@ final class LiveTrafficTests: XCTestCase {
 
     func testRestartsGapsAndLimits() {
         var l = LiveLanes()
-        l.update(["US": PlaceTraffic(bytesIn: 9000)], now: 0)
-        l.update(["US": PlaceTraffic(bytesIn: 100)], now: 2)
+        l.update(["US": PlaceTraffic(bytesIn: 9000)], now: 0) { a, _ in Self.place(a) }
+        l.update(["US": PlaceTraffic(bytesIn: 100)], now: 2) { a, _ in Self.place(a) }
         XCTAssertTrue(l.isIdle(now: 2), "the daemon restarted")
-        l.update(["US": PlaceTraffic(bytesIn: 900_000)], now: 60)
+        l.update(["US": PlaceTraffic(bytesIn: 900_000)], now: 60) { a, _ in Self.place(a) }
         XCTAssertTrue(l.isIdle(now: 60), "the map was hidden")
         var many = [String: PlaceTraffic]()
         for i in 0..<200 { many["C\(i)"] = PlaceTraffic(bytesIn: UInt64(i + 1) * 1000, blocked: 1) }
-        l.update(many, now: 61)
+        l.update(many, now: 61) { a, _ in Self.place(a) }
         let f = l.frame(now: 62)
         XCTAssertEqual(f.filter { !$0.key.blocked }.count, LiveLanes.maxLanes)
         XCTAssertLessThanOrEqual(f.filter(\.key.blocked).count, 8)
-        XCTAssertTrue(f.contains { $0.key.country == "C199" }, "the busiest stay")
+        XCTAssertTrue(f.contains { $0.key.place.country == "C199" }, "the busiest stay")
         XCTAssertEqual(LiveLanes.width(bytesPerSecond: 0), 1.5)
         XCTAssertEqual(LiveLanes.width(bytesPerSecond: 1e12), 8)
     }
@@ -75,7 +86,6 @@ final class LiveTrafficTests: XCTestCase {
 
         var c = MapColors()
         XCTAssertEqual(c.color(.inbound, country: "AU"), MapColors.defaultInbound)
-        XCTAssertNil(c.dot(country: "AU"))
         let purple = HexColor(hex: "#800080")!
         c.set(purple, .inbound, country: "DE")
         XCTAssertEqual(c.mode, .country, "choosing a country colour switches it on")
@@ -100,13 +110,13 @@ final class LiveTrafficTests: XCTestCase {
 
     func testConnectionsHaveTheColourOfTheirArrow() {
         var c = MapColors()
-        XCTAssertEqual(c.color(of: flow(bytesIn: 99)), c.inbound)
-        XCTAssertEqual(c.color(of: flow()), c.outbound)
-        XCTAssertEqual(c.color(of: flow(allowed: false, bytesIn: 99)), c.outbound, "blocked ones only tried")
-        XCTAssertNil(c.color(of: flow(country: nil)), "not on the map")
+        XCTAssertEqual(c.arrow(of: flow(bytesIn: 99)), c.inbound)
+        XCTAssertEqual(c.arrow(of: flow()), c.outbound)
+        XCTAssertEqual(c.arrow(of: flow(allowed: false, bytesIn: 99)), MapColors.blocked)
+        XCTAssertNil(c.arrow(of: flow(country: nil)), "not on the map")
         c.mode = .country
-        XCTAssertEqual(c.color(of: flow()), c.countries["US"]?.to)
-        XCTAssertEqual(c.color(of: flow(bytesIn: 99)), c.countries["US"]?.source)
+        XCTAssertEqual(c.arrow(of: flow()), c.countries["US"]?.to)
+        XCTAssertEqual(c.arrow(of: flow(bytesIn: 99)), c.countries["US"]?.source)
     }
 
     func testRightClickChoicesSayWhoTheyAreFor() throws {

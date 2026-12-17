@@ -65,7 +65,7 @@ final class GeoIPTests: XCTestCase {
 
     /// Maps that all point at the same map triple the work at each level.
     /// The work limit must stop a tiny file from causing a very long lookup.
-    func testPointerExpansionIsBounded() {
+    func testPointerExpansionIsBounded() throws {
         var buf: [UInt8] = [0xA1, 0x01]  // uint16 = 1
         var prev = 0
         var offsets = [Int]()
@@ -80,14 +80,16 @@ final class GeoIPTests: XCTestCase {
             offsets.append(o)
             prev = o
         }
-        var small = MMDBReader.Decoder(buf: buf, sectionStart: 0)
-        XCTAssertNoThrow(try small.decode(at: offsets[2]))
-        var big = MMDBReader.Decoder(buf: buf, sectionStart: 0)
-        let start = Date()
-        XCTAssertThrowsError(try big.decode(at: offsets[13])) { err in
-            XCTAssertEqual(err as? MMDBReader.MMDBError, .corrupt("too many values"))
+        try buf.withUnsafeBytes { buf in
+            var small = MMDBReader.Decoder(buf: buf, sectionStart: 0)
+            XCTAssertNoThrow(try small.decode(at: offsets[2]))
+            var big = MMDBReader.Decoder(buf: buf, sectionStart: 0)
+            let start = Date()
+            XCTAssertThrowsError(try big.decode(at: offsets[13])) { err in
+                XCTAssertEqual(err as? MMDBReader.MMDBError, .corrupt("too many values"))
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(start), 5)
         }
-        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
     }
 
     func testTruncatedDatabasesNeverCrash() {
