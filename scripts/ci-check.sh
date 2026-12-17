@@ -717,22 +717,54 @@ gui-interact)
         return 1
     }
     settings '{"mode":"ask"}'
-    say "status menu"
-    ui "click $MB" >/dev/null
-    sleep 4
-    screencapture -x "$SHOTS/screen-menu-map.png" || true
-    osascript -e 'tell application "System Events" to key code 53' # Escape
-    sleep 1
-    right_click_icon() {
+    click_icon() { # left|right
         pos="$(ui "get position of $MB" | tr -d ' ')"
-        swift "$ROOT/scripts/ui-click.swift" right "$((${pos%,*} + 8))" "$((${pos#*,} + 8))"
+        swift "$ROOT/scripts/ui-click.swift" "$1" "$((${pos%,*} + 8))" "$((${pos#*,} + 8))"
         sleep 2
     }
+    right_click_icon() { click_icon right; }
+    map_width() { swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" width; }
+    say "the first click opens the map and its connections, while another app is in front"
+    osascript -e 'tell application "Finder" to activate'; sleep 1
+    click_icon left
+    screencapture -x "$SHOTS/screen-menu-map.png" || true
+    closed_list="$(map_width)" || die "the first click on the icon did not open the map"
+    # Connections sits 60 pt from the right and 20 pt from the bottom.
+    swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" 60 20
+    sleep 2
+    screencapture -x "$SHOTS/screen-menu-map-connections.png" || true
+    [ "$(map_width)" -gt "$closed_list" ] || die "the first click on Connections did nothing"
+    # With the list drawn beside the map, the button is 320 pt further from the right.
+    toggle_list() { swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" 380 20; sleep 2; }
+    toggle_list
+    [ "$(map_width)" = "$closed_list" ] || die "the map got wider, but did not show the list"
+    osascript -e 'tell application "System Events" to key code 53' # Escape
+    sleep 1
+    if map_width >/dev/null; then die "Escape did not close the map"; fi
+    say "status menu"
     right_click_icon
     ui "get name of every menu item of menu 1 of $MB" | tee /tmp/menu.txt
     screencapture -x "$SHOTS/screen-menu.png" || true
     osascript -e 'tell application "System Events" to key code 53' # Escape
     grep "Panic: allow all traffic" /tmp/menu.txt | grep -q "Quit Informant" || die "status menu incomplete"
+    say "the first click counts after a menu too"
+    click_icon left
+    map_width >/dev/null || die "the click on the icon after its menu did not open the map"
+    # Options sits 55 pt from the left of the 640 pt wide map.
+    swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" 585 20
+    sleep 2
+    screencapture -x "$SHOTS/screen-map-options.png" || true
+    osascript -e 'tell application "System Events" to key code 53' # Escape, for the menu
+    sleep 1
+    swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" 60 20
+    sleep 2
+    screencapture -x "$SHOTS/screen-after-options.png" || true
+    [ "$(map_width)" -gt "$closed_list" ] || die "the click on Connections after Options did nothing"
+    toggle_list
+    # Like a person: the menu once more, and then straight to the prompt.
+    right_click_icon
+    osascript -e 'tell application "System Events" to key code 53' # Escape
+    if map_width >/dev/null; then die "the menu did not close the map"; fi
     say "answer a prompt by clicking Block"
     # Clear prompts left from earlier steps so the one on screen is ours.
     for pid in $(json '" ".join(p["id"] for p in s["prompts"])'); do

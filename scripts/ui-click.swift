@@ -1,6 +1,7 @@
 // CI helper: clicks a point in a window, given as an offset from its
 // bottom-right corner. UI scripting cannot see the prompt panel, so tests
-// click it by position. It can also right-click a point on the screen.
+// click it by position. It can also click a point on the screen, or print a
+// window's width.
 import CoreGraphics
 import Foundation
 
@@ -13,12 +14,21 @@ func click(_ p: CGPoint, _ types: [CGEventType], _ button: CGMouseButton) {
 }
 
 let args = CommandLine.arguments
-if args.count == 4, args[1] == "right", let x = Double(args[2]), let y = Double(args[3]) {
-    click(CGPoint(x: x, y: y), [.rightMouseDown, .rightMouseUp], .right)
+if args.count == 4, ["left", "right"].contains(args[1]), let x = Double(args[2]), let y = Double(args[3]) {
+    let p = CGPoint(x: x, y: y)
+    if args[1] == "left" {
+        click(p, [.leftMouseDown, .leftMouseUp], .left)
+    } else {
+        click(p, [.rightMouseDown, .rightMouseUp], .right)
+    }
     exit(0)
 }
-guard args.count == 5, let dx = Double(args[3]), let dy = Double(args[4]) else {
-    print("usage: ui-click.swift <owner> <window title> <offset from right> <offset from bottom> | right <x> <y>")
+let widthOnly = args.count == 4 && args[3] == "width"
+guard args.count == 5 || widthOnly, let dx = widthOnly ? 0 : Double(args[3]), let dy = widthOnly ? 0 : Double(args[4])
+else {
+    print(
+        "usage: ui-click.swift <owner> <window title> <offset from right> <offset from bottom> | <owner> <window title> width | left|right <x> <y>"
+    )
     exit(2)
 }
 let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -34,6 +44,10 @@ else {
         "window not found; on screen: \(windows.compactMap { "\($0[kCGWindowOwnerName as String] ?? "?")/\($0[kCGWindowName as String] ?? "")" })"
     )
     exit(1)
+}
+if widthOnly {
+    print(Int(width))
+    exit(0)
 }
 let p = CGPoint(x: x + width - dx, y: y + height - dy)
 print("clicking \(p) in \(args[1])/\(args[2]) at \(b)")
