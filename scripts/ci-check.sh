@@ -734,6 +734,10 @@ gui-interact)
     sleep 2
     screencapture -x "$SHOTS/screen-menu-map-connections.png" || true
     [ "$(map_width)" -gt "$closed_list" ] || die "the first click on Connections did nothing"
+    # With the list drawn beside the map, the button is 320 pt further from the right.
+    toggle_list() { swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" 380 20; sleep 2; }
+    toggle_list
+    [ "$(map_width)" = "$closed_list" ] || die "the map got wider, but did not show the list"
     osascript -e 'tell application "System Events" to key code 53' # Escape
     sleep 1
     if map_width >/dev/null; then die "Escape did not close the map"; fi
@@ -743,6 +747,24 @@ gui-interact)
     screencapture -x "$SHOTS/screen-menu.png" || true
     osascript -e 'tell application "System Events" to key code 53' # Escape
     grep "Panic: allow all traffic" /tmp/menu.txt | grep -q "Quit Informant" || die "status menu incomplete"
+    say "the first click counts after a menu too"
+    click_icon left
+    map_width >/dev/null || die "the click on the icon after its menu did not open the map"
+    # Options sits 55 pt from the left of the 640 pt wide map.
+    swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" 585 20
+    sleep 2
+    screencapture -x "$SHOTS/screen-map-options.png" || true
+    osascript -e 'tell application "System Events" to key code 53' # Escape, for the menu
+    sleep 1
+    swift "$ROOT/scripts/ui-click.swift" Informant "Informant map" 60 20
+    sleep 2
+    screencapture -x "$SHOTS/screen-after-options.png" || true
+    [ "$(map_width)" -gt "$closed_list" ] || die "the click on Connections after Options did nothing"
+    toggle_list
+    # Like a person: the menu once more, and then straight to the prompt.
+    right_click_icon
+    osascript -e 'tell application "System Events" to key code 53' # Escape
+    if map_width >/dev/null; then die "the menu did not close the map"; fi
     say "answer a prompt by clicking Block"
     # Clear prompts left from earlier steps so the one on screen is ours.
     for pid in $(json '" ".join(p["id"] for p in s["prompts"])'); do

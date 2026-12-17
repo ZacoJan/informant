@@ -36,7 +36,9 @@
             updateIcon(client.config)
             statusItem.button?.target = self
             statusItem.button?.action = #selector(iconClicked)
-            statusItem.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+            // Not on mouse down: the menu would take the mouse up, and the icon, still waiting
+            // for it, the next click.
+            statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
             client.onPrompt = { [weak self] p in self?.enqueuePrompt(p) }
             client.onPromptResolved = { [weak self] id in self?.promptResolved(id) }
@@ -94,7 +96,7 @@
         /// Left click: the map. Right click or Control-click: the options.
         @objc private func iconClicked() {
             let e = NSApp.currentEvent
-            let right = e?.type == .rightMouseDown || e?.modifierFlags.contains(.control) == true
+            let right = e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true
             if right { showIconMenu() } else { toggleMap() }
         }
 
@@ -122,13 +124,17 @@
                     self?.openWindow()
                 },
                 showOptions: { [weak self] in
-                    self?.optionsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+                    // Once the click is over, or the button would miss the next one.
+                    RunLoop.main.perform {
+                        self?.optionsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+                    }
                 })
             let size = MapPopover.size(connections: prefs.popoverConnections)
             let m = MapPanel(view, size: size, under: button) { [weak self] in self?.mapDidClose() }
             mapPanel = m
             m.show(size: size)
-            mapSize = prefs.$popoverConnections.dropFirst().sink { [weak m] on in
+            // After the value has changed: resizing draws the map, which would show the old one.
+            mapSize = prefs.$popoverConnections.dropFirst().receive(on: RunLoop.main).sink { [weak m] on in
                 m?.resize(to: MapPopover.size(connections: on))
             }
         }
