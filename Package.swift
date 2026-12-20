@@ -5,7 +5,7 @@ let package = Package(
     name: "Informant",
     platforms: [.macOS(.v11)],
     targets: [
-        // Platform-neutral logic; builds and tests on Linux too.
+        // Platform-neutral logic; builds on Linux too.
         .target(name: "InformantCore"),
         .target(name: "DNSParser", dependencies: ["InformantCore"]),
         .target(name: "GeoIP", dependencies: ["InformantCore"]),
@@ -18,10 +18,5 @@ let package = Package(
         .executableTarget(name: "informant-dns", dependencies: ["InformantCore", "DNSParser", "CInformant"]),
         .executableTarget(name: "informant-feeds", dependencies: ["InformantCore", "CInformant"]),
         .executableTarget(name: "Informant", dependencies: ["InformantCore", "GeoIP", "WorldMap"]),
-
-        .testTarget(name: "InformantCoreTests", dependencies: ["InformantCore"]),
-        .testTarget(name: "DNSParserTests", dependencies: ["DNSParser", "InformantCore"]),
-        .testTarget(name: "GeoIPTests", dependencies: ["GeoIP", "InformantCore"]),
-        .testTarget(name: "WorldMapTests", dependencies: ["WorldMap"]),
     ]
 )

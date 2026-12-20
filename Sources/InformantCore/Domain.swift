@@ -3,6 +3,9 @@ public enum Domain {
     /// Lowercases, removes a trailing dot and checks the syntax (underscores
     /// are allowed, as in real DNS). Returns nil if invalid.
     public static func normalize(_ raw: String) -> String? {
+        // ASCII only, before lowercasing: some other letters lowercase to ASCII (K, the
+        // Kelvin sign, becomes "k").
+        guard raw.utf8.allSatisfy({ $0 < 0x80 }) else { return nil }
         var s = raw.lowercased()
         if s.hasSuffix(".") { s.removeLast() }
         guard !s.isEmpty, s.utf8.count <= 253 else { return nil }

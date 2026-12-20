@@ -58,8 +58,30 @@
             else { return false }
             let runtimeFlag: UInt32 = 0x10000  // kSecCodeSignatureRuntime
             guard flags & runtimeFlag != 0 else { return false }
+            // Any admin's program can put another folder at that path holding a copy of the
+            // real program. The app must be root's, and its resources must be the signed ones.
+            guard Self.ownedByRoot(Paths.appPath, below: p),
+                SecStaticCodeCheckValidity(sc, SecCSFlags(rawValue: kSecCSStrictValidate), req) == errSecSuccess
+            else { return false }
 
             if #available(macOS 13.0, *) { conn.setCodeSigningRequirement(reqText) }
+            return true
+        }
+    }
+
+    extension PeerValidator {
+        /// True if `root` and every folder from it down to `path` are root's and writable
+        /// by no one else, and none is a link.
+        static func ownedByRoot(_ root: String, below path: String) -> Bool {
+            guard path == root || path.hasPrefix(root + "/") else { return false }
+            var parts = [root]
+            for name in path.dropFirst(root.count).split(separator: "/") { parts.append(parts.last! + "/" + name) }
+            for part in parts {
+                var st = stat()
+                guard lstat(part, &st) == 0, st.st_uid == 0, st.st_mode & S_IFMT != S_IFLNK,
+                    st.st_mode & (S_IWGRP | S_IWOTH) == 0
+                else { return false }
+            }
             return true
         }
     }
@@ -119,18 +141,27 @@
             conn.remoteObjectInterface = NSXPCInterface(with: ClientXPCProtocol.self)
 
             lock.lock()
-            // Per user too, so that nobody can keep the others' apps out.
+            // Per user too, so that nobody can keep the others' apps out. A user's ninth
+            // connection takes the place of their oldest, so stuck programs of theirs cannot
+            // keep their own app out either.
             let user = conn.effectiveUserIdentifier
-            guard clients.count < 32, clients.values.filter({ $0.conn.effectiveUserIdentifier == user }).count < 8
-            else {
+            let mine = clients.filter { $0.value.conn.effectiveUserIdentifier == user }
+            var evicted: NSXPCConnection?
+            if mine.count >= 8, let oldest = mine.keys.min() {
+                evicted = clients.removeValue(forKey: oldest)?.conn
+            }
+            guard clients.count < 32 else {
                 lock.unlock()
+                evicted?.invalidate()
                 return false
             }
+            if evicted != nil { os_log("a user has 8 connections; closing their oldest", log: log, type: .error) }
             // Never used twice, so a late handler cannot remove a newer client.
             nextID += 1
             let id = nextID
             clients[id] = Client(conn)
             lock.unlock()
+            evicted?.invalidate()
             conn.invalidationHandler = { [weak self] in
                 self?.lock.lock()
                 self?.clients[id] = nil

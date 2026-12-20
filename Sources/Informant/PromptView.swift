@@ -7,6 +7,8 @@
     final class PromptQueue: ObservableObject {
         /// Whether approving a destination opens it for this app only.
         @Published var approvalsPerApp = false
+        /// What each prompt starts with.
+        @Published var defaults = PromptDefaults()
         @Published private(set) var prompts: [PromptRequest] = []
         @Published var currentID: UUID?
         @Published var expanded = false
@@ -106,7 +108,7 @@
                 if let p = queue.current {
                     PromptView(
                         prompt: p, countryName: p.country.map(countryName), queued: queue.prompts.count - 1,
-                        expanded: queue.expanded, approvalsPerApp: queue.approvalsPerApp,
+                        expanded: queue.expanded, approvalsPerApp: queue.approvalsPerApp, defaults: queue.defaults,
                         armDelay: queue.pickedByUser ? 0 : armDelay,
                         toggleList: { queue.expanded.toggle() },
                         decide: { decide(p, $0) }
@@ -192,6 +194,7 @@
         let queued: Int
         var expanded = false
         var approvalsPerApp = false
+        var defaults = PromptDefaults()
         var armDelay: TimeInterval = 1
         var toggleList: () -> Void = {}
         /// Nil when dismissed without a decision.
@@ -199,6 +202,9 @@
 
         @ViewState private var scope: PromptScope = .host
         @ViewState private var onlyThisApp = false
+        @ViewState private var time = AnswerTime.always
+        @ViewState private var customCount = 2
+        @ViewState private var customUnit = AnswerTime.Unit.hours
         /// Buttons start disabled so a click meant for another window cannot
         /// answer a prompt that just appeared.
         @ViewState private var armed = false
@@ -206,8 +212,23 @@
         private var destination: String { prompt.hostname ?? prompt.remote.description }
         private var choices: [PromptChoice] { prompt.choices(countryName: countryName) }
         private var choice: PromptChoice? { choices.first { $0.scope == scope } }
-        private var blockDecision: PromptDecision {
-            scope == .everything || (onlyThisApp && scope != .country) ? .blockForApp(scope) : .block(scope)
+        private func decision(_ answer: PromptAnswer) -> PromptDecision? {
+            prompt.decision(
+                answer, for: time, scope: scope, onlyThisApp: onlyThisApp && prompt.app.isIdentified,
+                until: time.until(custom: customCount, customUnit))
+        }
+        private var blockDecision: PromptDecision? { decision(.block) }
+        /// What the chosen time means.
+        private func note(for time: AnswerTime) -> String {
+            switch time {
+            case .once:
+                return "Once: just this time. Allow lets this app reach it for now, Block closes this address "
+                    + "to \(prompt.app.displayName) for 15 minutes, and Ignore asks again next time."
+            case .always: return "Always: until you change it under Rules. Ignore asks again next time."
+            default:
+                return "The answer ends after that, and Informant asks again. Ignore asks nothing until then. "
+                    + "Countries can only be blocked for good."
+            }
         }
         private var allowReach: String {
             scope == .everything || approvalsPerApp
@@ -216,11 +237,28 @@
         }
         private var reach: String {
             switch blockDecision {
-            case .blockForApp:
+            case .blockForApp?, .blockUntil(_, true, _)?,
+                .blockOnce? where prompt.app.isIdentified:
                 return
                     "Informant stops each of this app's connections as it opens. A very short one can finish first."
             default: return "Blocking applies to every app."
             }
+        }
+
+        /// New text, such as a threat-list warning, can move the buttons: wait again before they work.
+        private func rearm() {
+            guard armed, armDelay > 0 else { return }
+            armed = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + armDelay) { armed = true }
+        }
+
+        /// A button that sends its decision for the chosen time, or is greyed out if there is none.
+        /// Ignoring once works before the buttons are armed: it changes nothing.
+        private func answerButton(_ title: String, _ answer: PromptAnswer) -> some View {
+            let d = decision(answer)
+            // Worked out again on the click, so a timed answer starts then.
+            return Button(title) { if let d = decision(answer) { decide(d) } }
+                .disabled((!armed && d != .ignoreOnce) || d == nil)
         }
 
         var body: some View {
@@ -231,7 +269,7 @@
                     VStack(alignment: .leading, spacing: 2) {
                         Text(prompt.app.displayName).font(.headline)
                         Text(prompt.app.origin).font(.caption).foregroundColor(.secondary)
-                            .lineLimit(2).truncationMode(.middle).help(prompt.app.path)
+                            .lineLimit(2).truncationMode(.middle).help(AppInfo.cleanName(prompt.app.path, limit: 300))
                     }
                     Spacer()
                     if queued > 0 {
@@ -264,7 +302,7 @@
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if scope != .everything && scope != .country {
+                if scope != .everything && scope != .country && prompt.app.isIdentified {
                     Picker("Block for", selection: $onlyThisApp) {
                         Text("Every app").tag(false)
                         Text("Only \(prompt.app.displayName)").tag(true)
@@ -272,23 +310,49 @@
                 }
                 Text((choice?.blockOnly == true ? "" : allowReach) + reach).font(.caption2).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Picker("For", selection: $time) {
+                            ForEach(AnswerTime.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        if time == .custom {
+                            Stepper(value: $customCount, in: 1...999) { Text(verbatim: "\(customCount)") }
+                                .fixedSize()
+                            Picker("Unit", selection: $customUnit) {
+                                ForEach(AnswerTime.Unit.allCases, id: \.self) { Text($0.title).tag($0) }
+                            }
+                            .labelsHidden().fixedSize()
+                        }
+                    }
+                    // Every note is laid out, so the window keeps its height when the time changes.
+                    ZStack(alignment: .topLeading) {
+                        ForEach(AnswerTime.allCases, id: \.self) { t in
+                            Text(note(for: t)).font(.caption).foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true).opacity(t == time ? 1 : 0)
+                        }
+                    }
+                }
                 HStack {
-                    Button("Ignore") { decide(nil) }
+                    answerButton("Ignore", .ignore)
                     Spacer()
-                    Button("Allow Once") { decide(.allowOnce) }.disabled(!armed)
-                    Button("Allow") { decide(.allowAlways(scope)) }
-                        .disabled(!armed || choice?.blockOnly == true)
-                    Button("Block") { decide(blockDecision) }.disabled(!armed)
+                    answerButton("Allow", .allow)
+                    answerButton("Block", .block)
                 }
             }
             .padding(16)
             .frame(width: 460)
             .onChange(of: prompt.hostname) { host in
                 // Never change the selection once the buttons can be clicked.
-                if host != nil && !armed { scope = .host }
+                if host != nil && !armed { scope = defaults.scope(in: choices) }
+                rearm()
             }
+            .onChange(of: prompt.flaggedBy) { _ in rearm() }
             .onAppear {
-                if prompt.hostname == nil { scope = .ip }
+                scope = defaults.scope(in: choices)
+                onlyThisApp = defaults.onlyThisApp
+                time = defaults.time
+                customCount = defaults.customCount
+                customUnit = defaults.customUnit
                 if armDelay <= 0 {
                     armed = true
                 } else {

@@ -38,14 +38,14 @@
                 return Renderer.renderAll(to: args[1])
             case "status", "snapshot":
                 let limit = args.count > 1 ? Int(args[1]) ?? 0 : 0
-                guard let resp = Connection().send(.snapshot(flowLimit: limit)) else {
+                guard let resp = Connection.once(.snapshot(flowLimit: limit)) else {
                     return fail("no reply from informantd")
                 }
                 guard case .snapshot(let s) = resp else { return print(resp) }
                 return cmd == "status" ? printJSON(s.status) : printJSON(s)
             case "statistics":
                 let hours = args.count > 1 ? Int(args[1]) ?? 24 : 24
-                guard let resp = Connection().send(.statistics(hours: hours)) else {
+                guard let resp = Connection.once(.statistics(hours: hours)) else {
                     return fail("no reply from informantd")
                 }
                 return print(resp)
@@ -69,7 +69,7 @@
                     ? args[2] : ((args[1] as NSString).lastPathComponent as NSString).deletingPathExtension
                 let use: ListUse = cmd == "import" ? .block : cmd == "import-flag" ? .flag : .allow
                 if use != .allow { list = list.forBlocking() }
-                guard let resp = Connection().send(.importList(name: name, text: list.text, use: use)) else {
+                guard let resp = Connection.once(.importList(name: name, text: list.text, use: use)) else {
                     return fail("no reply from informantd")
                 }
                 if case .ok = resp {
@@ -83,6 +83,7 @@
                 let data: Data
                 do { data = try ListSource.readFile(args[2]) } catch { return fail("\(args[2]): \(error)") }
                 let c = Connection()
+                defer { c.close() }
                 guard case .snapshot(let s)? = c.send(.snapshot(flowLimit: 1)) else {
                     return fail("no reply from informantd")
                 }
@@ -96,14 +97,14 @@
                 guard args.count == 2, let req = try? IPC.decode(DaemonRequest.self, from: Data(args[1].utf8)) else {
                     return fail("request must be a JSON-encoded DaemonRequest")
                 }
-                guard let resp = Connection().send(req) else { return fail("no reply from informantd") }
+                guard let resp = Connection.once(req) else { return fail("no reply from informantd") }
                 return print(resp)
             case "request-raw", "request-raw-size":
                 guard args.count == 2 else { return usage() }
                 let bytes =
                     cmd == "request-raw"
                     ? Data(args[1].utf8) : Data(repeating: 0x41, count: min(Int(args[1]) ?? 0, 64 << 20))
-                guard let resp = Connection().sendRaw(bytes, authorization: nil) else {
+                guard let resp = Connection.onceRaw(bytes, authorization: nil) else {
                     return fail("no reply from informantd")
                 }
                 return print(resp)
@@ -113,7 +114,7 @@
                 else { return usage() }
                 var blob = Data(count: 32)
                 for i in blob.indices { blob[i] = .random(in: 0...255) }
-                guard let resp = Connection().sendRaw(data, authorization: blob) else {
+                guard let resp = Connection.onceRaw(data, authorization: blob) else {
                     return fail("no reply from informantd")
                 }
                 return print(resp)
@@ -139,6 +140,7 @@
             -> Int32
         {
             let conn = Connection()
+            defer { conn.close() }
             let found = DispatchSemaphore(value: 0)
             var prompt: PromptRequest?
             let lock = NSLock()
@@ -227,6 +229,22 @@
                 conn.exportedObject = self
                 conn.resume()
             }
+
+            /// Sends one request and closes the connection, so it does not hold one of the
+            /// user's places at the daemon while this program waits for something else.
+            static func once(_ req: DaemonRequest, timeout: TimeInterval = 20) -> DaemonResponse? {
+                let c = Connection()
+                defer { c.close() }
+                return c.send(req, timeout: timeout)
+            }
+
+            static func onceRaw(_ data: Data, authorization: Data?, timeout: TimeInterval = 20) -> DaemonResponse? {
+                let c = Connection()
+                defer { c.close() }
+                return c.sendRaw(data, authorization: authorization, timeout: timeout)
+            }
+
+            func close() { conn.invalidate() }
 
             func event(_ data: Data) {
                 if let e = try? IPC.decode(DaemonEvent.self, from: data) { onEvent?(e) }

@@ -83,10 +83,16 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
     public var appName: String?
     public var created: Date
     public var note: String?
+    /// The rule ends then. Nil keeps it until it is removed.
+    public var expires: Date?
+    /// Made by answering a prompt, which needs no administrator. Such an allow never opens
+    /// what a block rule, country, network or list blocks.
+    public var fromPrompt: Bool?
 
     public init(
         id: UUID = UUID(), action: RuleAction, target: RuleTarget, appIdentity: String? = nil,
-        appName: String? = nil, appOnly: Bool = false, created: Date = Date(), note: String? = nil
+        appName: String? = nil, appOnly: Bool = false, created: Date = Date(), note: String? = nil,
+        expires: Date? = nil, fromPrompt: Bool = false
     ) {
         self.id = id
         self.action = action
@@ -96,7 +102,13 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
         self.appOnly = appOnly ? true : nil
         self.created = created
         self.note = note
+        self.expires = expires
+        self.fromPrompt = fromPrompt ? true : nil
     }
+
+    public var isFromPrompt: Bool { fromPrompt == true }
+
+    public func hasEnded(at now: Date = Date()) -> Bool { expires.map { $0 <= now } ?? false }
 
     public var isAppOnly: Bool { appOnly == true && appIdentity != nil }
 
@@ -114,7 +126,15 @@ public struct Rule: Hashable, Codable, Identifiable, Sendable {
         case .domain(let d):
             guard let n = Domain.normalize(d) else { throw ValidationError("invalid domain: \(d)") }
             r.target = .domain(n)
-        case .network(let c):
+        case .network(var c):
+            // pf never matches IPv4 traffic against IPv4-mapped IPv6, so store it as IPv4.
+            if c.family == .v6, c.network.unmapped.family == .v4 {
+                guard c.prefix >= 96, let v4 = CIDR(address: c.network.unmapped, prefix: c.prefix - 96) else {
+                    throw ValidationError("write IPv4 addresses as IPv4: \(c)")
+                }
+                c = v4
+                r.target = .network(c)
+            }
             if action == .block && SpecialRanges.isTooBroad(c) {
                 throw ValidationError("block range \(c) is too broad")
             }
@@ -310,10 +330,31 @@ public struct Config: Codable, Equatable, Sendable {
     public var rules: [Rule] = []
     /// Set when the user confirms the network still works in fail-closed mode.
     public var failClosedConfirmed = false
-    /// Emergency "allow everything" switch. Survives daemon restarts.
+    /// Promiscuous mode: everything is let through. Survives daemon restarts.
     public var panic = false
+    /// Paranoid mode: everything is blocked, even what was allowed. Survives daemon restarts.
+    public var paranoid = false
+    /// Destinations not to ask about until then, by `PromptRequest.coalescingKey`.
+    public var ignored: [String: Date] = [:]
+    public static let maxIgnored = 1000
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case version, settings, rules, failClosedConfirmed, panic, paranoid, ignored
+    }
+
+    /// A file without the rest is damaged. Paranoid mode and `ignored` are newer, so files can be without them.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        settings = try c.decode(Settings.self, forKey: .settings)
+        rules = try c.decode([Rule].self, forKey: .rules)
+        failClosedConfirmed = try c.decode(Bool.self, forKey: .failClosedConfirmed)
+        panic = try c.decode(Bool.self, forKey: .panic)
+        paranoid = try c.decodeIfPresent(Bool.self, forKey: .paranoid) ?? false
+        ignored = try c.decodeIfPresent([String: Date].self, forKey: .ignored) ?? [:]
+    }
 
     /// True if a rule or the country blocklist already settles what happens to
     /// this connection, so there is nothing to ask. A rule settles it for
@@ -330,6 +371,8 @@ public struct Config: Codable, Equatable, Sendable {
     /// for one app covers that app only. The saved rules stay as they are, so
     /// turning the setting off shares them again.
     public var effectiveRules: [Rule] {
+        let now = Date()
+        let rules = self.rules.filter { !$0.hasEnded(at: now) }
         guard settings.approvalsPerApp else { return rules }
         return rules.map { r in
             guard r.action == .allow, r.appIdentity != nil else { return r }
@@ -350,6 +393,14 @@ public struct Config: Codable, Equatable, Sendable {
 
     /// Adds a rule in place of any older one for the same thing.
     public mutating func addRule(_ rule: Rule) throws {
+        // A rule for a while does not end one that does the same for longer.
+        if let end = rule.expires,
+            rules.contains(where: {
+                rule.replaces($0) && $0.action == rule.action && ($0.expires ?? .distantFuture) >= end
+            })
+        {
+            return
+        }
         rules.removeAll { rule.replaces($0) }
         guard rules.count < Config.maxRules else { throw ValidationError("rule limit reached") }
         rules.append(rule)
@@ -358,6 +409,7 @@ public struct Config: Codable, Equatable, Sendable {
     public func validated() throws -> Config {
         guard version == Config.currentVersion else { throw ValidationError("unsupported config version \(version)") }
         guard rules.count <= Config.maxRules else { throw ValidationError("too many rules") }
+        guard ignored.count <= Config.maxIgnored else { throw ValidationError("too many ignored destinations") }
         var c = self
         c.settings = try settings.validated()
         c.rules = try rules.map { try $0.validated() }

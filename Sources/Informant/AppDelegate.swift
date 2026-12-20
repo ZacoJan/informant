@@ -52,6 +52,7 @@
                 in: &cancellables)
             client.$connected.receive(on: RunLoop.main).sink { [weak self] c in if c { self?.welcome() } }.store(
                 in: &cancellables)
+            prefs.$promptDefaults.sink { [weak self] d in self?.promptQueue.defaults = d }.store(in: &cancellables)
             client.connect()
             if CommandLine.arguments.contains("--show-window") { openWindow() }
         }
@@ -176,8 +177,12 @@
             menu.addItem(.separator())
             menu.addItem(
                 item(
-                    c.panic ? "End panic mode (re-enable filtering)" : "Panic: allow all traffic",
+                    c.panic ? "End promiscuous mode (filter again)" : "Promiscuous: allow all traffic",
                     #selector(togglePanic)))
+            menu.addItem(
+                item(
+                    c.paranoid ? "End paranoid mode (unblock)" : "Paranoid: block all traffic, even allowed",
+                    #selector(toggleParanoid)))
             menu.addItem(.separator())
             menu.addItem(item("Quit Informant (filtering continues)", #selector(quit), key: "q"))
             return menu
@@ -192,10 +197,14 @@
 
         private func updateIcon(_ c: Config) {
             let closed = c.settings.enforcement == .failClosed
-            statusItem?.button?.image = HatIcon.image(c.panic ? .outline : closed ? .solid : .normal)
+            statusItem?.button?.image = HatIcon.image(
+                c.panic ? .panic : c.paranoid ? .paranoid : closed ? .solid : .normal)
             statusItem?.button?.toolTip =
                 (c.panic
-                    ? "Informant: panic mode, nothing is filtered." : closed ? "Informant: fail-closed." : "Informant.")
+                    ? "Informant: promiscuous mode, nothing is filtered."
+                    : c.paranoid
+                        ? "Informant: paranoid mode, everything is blocked."
+                        : closed ? "Informant: fail-closed." : "Informant.")
                 + " Click for the map, right-click for options."
         }
 
@@ -213,6 +222,8 @@
                     styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
                 w.title = "Informant"
                 w.isReleasedWhenClosed = false
+                // The green button makes it a full-screen app of its own, like Safari.
+                w.collectionBehavior = [.fullScreenPrimary]
                 w.contentView = NSHostingView(rootView: root)
                 w.center()
                 w.setFrameAutosaveName("InformantMain")
@@ -265,6 +276,7 @@
         }
 
         @objc private func togglePanic() { client.send(.setPanic(!client.config.panic)) }
+        @objc private func toggleParanoid() { client.send(.setParanoid(!client.config.paranoid)) }
         @objc private func quit() { NSApp.terminate(nil) }
 
         // MARK: Fail-closed confirmation

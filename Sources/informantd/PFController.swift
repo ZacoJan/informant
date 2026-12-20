@@ -180,7 +180,10 @@
 
         private func anchorIsLoaded() -> Bool {
             let rules = pfctl(["-a", PFCompiler.anchor, "-s", "rules"])
-            return String(decoding: rules.output, as: UTF8.self).contains(PFCompiler.Table.essential)
+            // Any rule counts: paranoid mode names no table.
+            return String(decoding: rules.output, as: UTF8.self).split(separator: "\n").contains {
+                $0.hasPrefix("pass") || $0.hasPrefix("block") || $0.hasPrefix("anchor")
+            }
         }
 
         private func failedLoad(_ message: String) {
@@ -246,7 +249,7 @@
                 enable()
             }
             if needsRetry, let p = lastPolicy { apply(p) }
-            // In panic mode the anchor is empty on purpose.
+            // In promiscuous mode the anchor is empty on purpose.
             guard loadedRules != nil, lastPolicy?.panic == false else { return }
             if !anchorIsLoaded() {
                 os_log("Informant anchor was flushed by something else; reloading", log: log, type: .error)

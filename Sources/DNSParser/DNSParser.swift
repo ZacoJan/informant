@@ -305,7 +305,8 @@ public struct DNSQueryTracker {
         // Anyone can send packets here, so do little work for those that are not wanted.
         guard d.destinationPort == 53 || d.sourcePort == 53, let m = DNSParser.head(d.payload) else { return [] }
         if !m.isResponse {
-            guard d.destinationPort == 53 else { return [] }
+            // A query to oneself only comes from someone who also forges the answer.
+            guard d.destinationPort == 53, d.source != d.destination else { return [] }
             insert(
                 Key(client: d.source, clientPort: d.sourcePort, server: d.destination, id: m.id, question: m.question),
                 now: now)

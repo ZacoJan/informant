@@ -89,9 +89,9 @@ public struct TrafficArrow {
         return left + right.reversed()
     }
 
-    /// The arrowhead at the end of the path.
-    public func head(size: Double) -> [Point] {
-        let d = heading(at: 1)
+    /// An arrowhead with its tip at `t` along the path, pointing the way of flight.
+    public func head(at t: Double = 1, size: Double) -> [Point] {
+        let d = heading(at: t), b = point(at: t)
         return [
             b, Point(x: b.x - d.x * size - d.y * size * 0.6, y: b.y - d.y * size + d.x * size * 0.6),
             Point(x: b.x - d.x * size + d.y * size * 0.6, y: b.y - d.y * size - d.x * size * 0.6),

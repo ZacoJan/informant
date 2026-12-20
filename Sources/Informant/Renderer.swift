@@ -4,7 +4,7 @@
     import SwiftUI
 
     /// Renders every screen with sample data to PNG files, in light and dark
-    /// mode. CI uses this to check the UI.
+    /// mode, for checking the UI and for the README pictures.
     enum Renderer {
         static func renderAll(to dir: String) -> Int32 {
             let app = NSApplication.shared
@@ -28,7 +28,8 @@
             prefs.homeCountry = "CH"
             let countryPrefs = Preferences(store: nil)
             countryPrefs.homeCountry = "CH"
-            countryPrefs.mapColors.mode = .country
+            countryPrefs.mapColors.set(HexColor(hex: "#257de0")!, .outbound, country: "GB")
+            countryPrefs.mapColors.set(HexColor(hex: "#ee8412")!, .outbound, country: "CN")
             let offline = DaemonClient(preview: true)
             offline.loadPreview(status: nil, config: Config(), flows: [], prompts: [], feeds: [], connected: false)
 
@@ -210,8 +211,12 @@
                 if !renderView(view, to: "\(dir)/\(name).png") { failures += 1 }
             }
             // Menus cannot be drawn offscreen, so save the status menu as text.
-            let items = AppDelegate(client: client).optionsMenu().items.map {
-                $0.isSeparatorItem ? "----" : ($0.state == .on ? "[x] " : "    ") + $0.title
+            // Kept until the menu is read, as its items point back to it.
+            let delegate = AppDelegate(client: client)
+            let items = withExtendedLifetime(delegate) {
+                delegate.optionsMenu().items.map {
+                    $0.isSeparatorItem ? "----" : ($0.state == .on ? "[x] " : "    ") + $0.title
+                }
             }
             try? items.joined(separator: "\n").write(
                 toFile: "\(dir)/status-menu.txt", atomically: true, encoding: .utf8)
@@ -255,7 +260,7 @@
         /// Sample data covering the main visual states.
         struct Sample {
             let status = DaemonStatus(
-                version: "0.2.1", monitor: "NetworkStatistics", pfActive: true, pfError: nil,
+                version: "0.2.2", monitor: "NetworkStatistics", pfActive: true, pfError: nil,
                 failClosedRevertDeadline: nil, dnsHelperRunning: true, droppedEvents: 0,
                 countryEntries: 14_210, feedEntries: 1_342, dnsNames: 812)
             var config: Config {
@@ -413,15 +418,15 @@
                 let china = MapPlace(country: "CN", lon: 106.3, lat: 32.5)
                 let saoPaulo = MapPlace(country: "BR", state: "São Paulo", town: "São Paulo", lon: -46.6, lat: -23.5)
                 let moscow = MapPlace(country: "RU", state: "Moscow", town: "Moscow", lon: 37.6, lat: 55.8)
-                let rows: [(MapPlace, TrafficDirection, Bool, Double, Double?)] = [
-                    (ashburn, .inbound, false, 7, 0.55), (ashburn, .outbound, false, 3, 0.35),
-                    (frankfurt, .inbound, false, 4, 0.8), (tokyo, .outbound, false, 2, 0.6),
-                    (china, .inbound, false, 3, 0.4), (china, .outbound, false, 5, 0.7),
-                    (saoPaulo, .inbound, false, 2, nil), (moscow, .outbound, true, 2.5, 0.9),
+                let rows: [(MapPlace, TrafficDirection, Decision, Double, Double?)] = [
+                    (ashburn, .inbound, .approved, 7, 0.55), (ashburn, .outbound, .approved, 3, 0.35),
+                    (frankfurt, .inbound, .unasked, 4, 0.8), (tokyo, .outbound, .approved, 2, 0.6),
+                    (china, .inbound, .unasked, 3, 0.4), (china, .outbound, .unasked, 5, 0.7),
+                    (saoPaulo, .inbound, .unasked, 2, nil), (moscow, .outbound, .blocked, 2.5, 0.9),
                 ]
                 return rows.map {
                     LiveLanes.Lane(
-                        key: LiveLanes.Key(place: $0.0, direction: $0.1, blocked: $0.2), width: $0.3, opacity: 1,
+                        key: LiveLanes.Key(place: $0.0, direction: $0.1, decision: $0.2), width: $0.3, opacity: 1,
                         progress: $0.4)
                 }
             }

@@ -5,13 +5,21 @@ import Foundation
 public struct PlaceTraffic: Hashable, Codable, Sendable {
     public var bytesIn: UInt64
     public var bytesOut: UInt64
+    /// The part of these bytes that belongs to approved connections.
+    public var approvedIn: UInt64
+    public var approvedOut: UInt64
     /// New connections that were blocked.
     public var blocked: UInt64
     public var country: String?
 
-    public init(bytesIn: UInt64 = 0, bytesOut: UInt64 = 0, blocked: UInt64 = 0, country: String? = nil) {
+    public init(
+        bytesIn: UInt64 = 0, bytesOut: UInt64 = 0, approvedIn: UInt64 = 0, approvedOut: UInt64 = 0,
+        blocked: UInt64 = 0, country: String? = nil
+    ) {
         self.bytesIn = bytesIn
         self.bytesOut = bytesOut
+        self.approvedIn = approvedIn
+        self.approvedOut = approvedOut
         self.blocked = blocked
         self.country = country
     }
@@ -60,23 +68,25 @@ public enum TrafficDirection: String, Codable, CaseIterable, Sendable {
 }
 
 /// Turns running totals into the arrows on the map. Each place has a lane
-/// per direction and one for blocked connections. A lane fires an arrow again and again while data moves.
+/// per direction and decision. A lane fires an arrow again and again while
+/// data moves.
 /// Times are seconds on any steady clock.
 public struct LiveLanes {
     public struct Key: Hashable, Sendable {
         public var place: MapPlace
         public var direction: TrafficDirection
-        public var blocked: Bool
+        public var decision: Decision
 
-        public init(place: MapPlace, direction: TrafficDirection, blocked: Bool = false) {
+        public init(place: MapPlace, direction: TrafficDirection, decision: Decision = .unasked) {
             self.place = place
             self.direction = direction
-            self.blocked = blocked
+            self.decision = decision
         }
 
-        /// A fixed order, so that lanes do not swap places while drawing.
+        /// A fixed order, so that lanes do not swap places while drawing. Choices are on top.
         var order: (String, Double, Double, String, Int) {
-            (place.country, place.lon, place.lat, direction.rawValue, blocked ? 1 : 0)
+            let top = decision == .unasked ? 0 : decision == .approved ? 1 : 2
+            return (place.country, place.lon, place.lat, direction.rawValue, top)
         }
     }
 
@@ -117,8 +127,6 @@ public struct LiveLanes {
 
     static let flight = 1.5
     static let period = 1.9
-    /// Longer than the time between two updates, so steady traffic has no gaps.
-    static let hold = 3.0
     static let fade = 0.8
     /// After a longer pause the old totals say nothing about traffic now.
     static let maxGap = 10.0
@@ -127,6 +135,9 @@ public struct LiveLanes {
 
     private var lanes: [Key: State] = [:]
     private var last: (totals: [String: PlaceTraffic], time: Double)?
+
+    /// How long a line stays after its traffic stops, in seconds.
+    public var hold = TrafficStyle.stays[0]
 
     public init() {}
 
@@ -149,18 +160,21 @@ public struct LiveLanes {
             guard t != old else { continue }
             // Smaller totals mean the daemon restarted: wait for the next ones.
             guard t.bytesIn >= old.bytesIn, t.bytesOut >= old.bytesOut, t.blocked >= old.blocked,
+                t.approvedIn >= old.approvedIn, t.approvedOut >= old.approvedOut,
                 let place = locate(address, t)
             else { continue }
             let seconds = now - last.time
-            if t.bytesIn > old.bytesIn {
-                moving[Key(place: place, direction: .inbound), default: 0] += Double(t.bytesIn - old.bytesIn) / seconds
+            func add(_ direction: TrafficDirection, _ bytes: UInt64, approved: UInt64) {
+                let rest = bytes - min(approved, bytes)
+                for (decision, n) in [(Decision.approved, approved), (.unasked, rest)] where n > 0 {
+                    moving[Key(place: place, direction: direction, decision: decision), default: 0] +=
+                        Double(n) / seconds
+                }
             }
-            if t.bytesOut > old.bytesOut {
-                moving[Key(place: place, direction: .outbound), default: 0] +=
-                    Double(t.bytesOut - old.bytesOut) / seconds
-            }
+            add(.inbound, t.bytesIn - old.bytesIn, approved: t.approvedIn - old.approvedIn)
+            add(.outbound, t.bytesOut - old.bytesOut, approved: t.approvedOut - old.approvedOut)
             if t.blocked > old.blocked {
-                blocked[Key(place: place, direction: .outbound, blocked: true), default: 0] +=
+                blocked[Key(place: place, direction: .outbound, decision: .blocked), default: 0] +=
                     Double(t.blocked - old.blocked)
             }
         }
@@ -178,7 +192,7 @@ public struct LiveLanes {
             s.oldWidth = s.width(at: now)
             s.newWidth = width
             s.widthChanged = now
-            s.activeUntil = now + LiveLanes.hold
+            s.activeUntil = now + hold
             lanes[key] = s
             return
         }
@@ -188,7 +202,7 @@ public struct LiveLanes {
         }
         let start = now + Double(seed) / 100 * 0.9
         lanes[key] = State(
-            start: start, activeUntil: start + LiveLanes.hold, oldWidth: width, newWidth: width, widthChanged: now)
+            start: start, activeUntil: start + hold, oldWidth: width, newWidth: width, widthChanged: now)
     }
 
     public func frame(now: Double) -> [Lane] {

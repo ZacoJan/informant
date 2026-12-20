@@ -23,10 +23,13 @@ public struct MapCamera: Equatable, Sendable {
         return (origin(x, mw, w), origin(y, mh, h), mw, mh)
     }
 
+    /// How much taller than its true shape the map may be drawn, to fill a tall view.
+    public static let maxStretch = 1.12
+
     private static func base(width w: Double, height h: Double, inset: Double) -> (width: Double, height: Double) {
         let bw = max(1, w - inset * 2), bh = max(1, h - inset * 2)
         let width = min(bw, bh * Robinson.aspect)
-        return (width, width / Robinson.aspect)
+        return (width, min(bh, width / Robinson.aspect * maxStretch))
     }
 
     /// Zooms by a factor and keeps the point of the map at (px, py) where it is.

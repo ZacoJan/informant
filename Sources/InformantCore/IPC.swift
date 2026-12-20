@@ -23,17 +23,49 @@ public enum IPC {
     }
 
     /// For data from outside. JSONDecoder can crash on a malformed key, so a
-    /// parser that reports every error checks the text first.
+    /// parser that reports every error checks the text first. Both parsers recurse
+    /// for each level, so text nested deeper than any real message is refused before.
     public static func decodeUntrusted<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         guard data.count <= maxMessageSize else { throw ValidationError("message too large") }
+        guard nesting(data) <= maxNesting else { throw ValidationError("message nested too deeply") }
         _ = try JSONSerialization.jsonObject(with: data)
         return try decode(type, from: data)
+    }
+
+    static let maxNesting = 64
+
+    /// The deepest level of brackets and braces outside strings.
+    static func nesting(_ data: Data) -> Int {
+        var depth = 0, deepest = 0, inString = false, escaped = false
+        for b in data {
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if b == 0x5c {
+                    escaped = true
+                } else if b == 0x22 {
+                    inString = false
+                }
+                continue
+            }
+            switch b {
+            case 0x22: inString = true
+            case 0x5b, 0x7b:
+                depth += 1
+                deepest = max(deepest, depth)
+            case 0x5d, 0x7d: depth -= 1
+            default: break
+            }
+        }
+        return deepest
     }
 }
 
 public enum DaemonRequest: Codable, Sendable {
     case snapshot(flowLimit: Int)
     case answerPrompt(id: UUID, decision: PromptDecision)
+    /// Asks about an ignored destination again, by `PromptRequest.coalescingKey`.
+    case stopIgnoring(String)
     case addRule(Rule)
     case removeRule(UUID)
     /// Replaces the rule with the same id in one step.
@@ -41,7 +73,9 @@ public enum DaemonRequest: Codable, Sendable {
     case updateSettings(Settings)
     case confirmFailClosed
     case revertFailClosed
+    /// Promiscuous mode.
     case setPanic(Bool)
+    case setParanoid(Bool)
     case refreshFeeds
     /// Adds a list from a file or pasted text and turns it on.
     case importList(name: String, text: String, use: ListUse)
@@ -65,11 +99,14 @@ public enum DaemonRequest: Codable, Sendable {
     /// approval. Answers to the daemon's own questions do not.
     public var requiresAuthorization: Bool {
         switch self {
-        case .removeRule, .replaceRule, .updateSettings, .setPanic, .clearStatistics, .importList, .extendList,
+        case .removeRule, .replaceRule, .updateSettings, .setPanic, .setParanoid, .clearStatistics, .importList,
+            .extendList,
             .changeEntries, .importBackup:
             return true
-        case .addRule(let r): return r.action == .allow
-        case .snapshot, .answerPrompt, .confirmFailClosed, .revertFailClosed, .refreshFeeds, .statistics, .liveTraffic,
+        // A rule with an end time can take the place of one without, so it counts as weakening.
+        case .addRule(let r): return r.action == .allow || r.expires != nil
+        case .snapshot, .answerPrompt, .stopIgnoring, .confirmFailClosed, .revertFailClosed, .refreshFeeds, .statistics,
+            .liveTraffic,
             .exportBackup, .listText, .matchLists:
             return false
         }

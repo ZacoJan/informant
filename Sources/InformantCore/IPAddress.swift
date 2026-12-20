@@ -164,7 +164,8 @@ public struct IPAddress: Hashable, Comparable, Codable, CustomStringConvertible,
                     out.append(UInt16(v4 >> 16))
                     out.append(UInt16(v4 & 0xffff))
                 } else {
-                    guard !item.isEmpty, item.count <= 4, let g = UInt16(item, radix: 16) else { return nil }
+                    guard !item.isEmpty, item.count <= 4, item.allSatisfy(\.isHexDigit), let g = UInt16(item, radix: 16)
+                    else { return nil }
                     out.append(g)
                 }
             }

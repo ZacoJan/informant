@@ -21,13 +21,13 @@ Run the same line again to upgrade; your rules stay.
 
 ## Why you'll like it
 
-- 🗺️ **Watch it live.** Every connection on a world map, down to the town. Red means blocked.
-- ✋ **Be asked first.** A new app wants to go online? Allow it, block it, or block the whole country.
+- 🗺️ **Watch it live.** Every connection on a world map, down to the town, in a window or full screen. Red means blocked.
+- ✋ **Be asked first.** A new app wants to go online? Allow or block it once, for an hour, a week or for good: just that site, its network, or the whole country. Choose what the popup starts with in Settings.
 - 🚫 **Block known attackers.** Switch on free threat lists, or add your own from a file or link.
 - 🎯 **Rules per app.** "Let this app reach only that server" takes a few clicks.
 - 📊 **See where your data goes.** Top apps, countries and busiest hours.
 - 🪶 **Light and private.** No traffic passes through Informant, and there is no telemetry. Your history stays on your Mac.
-- 🛟 **Hard to lock yourself out.** Strict settings undo themselves unless you confirm, and *Panic* in the menu allows everything again.
+- 🛟 **Hard to lock yourself out.** Strict settings undo themselves unless you confirm, *Promiscuous* in the menu allows everything again, and *Paranoid* blocks everything at once.
 
 ## A closer look
 

@@ -28,7 +28,7 @@ public struct MapPlace: Hashable, Sendable {
 public enum Decision: Hashable, CaseIterable, Sendable {
     /// Let through because of something the user chose: a rule, a list or an answer.
     case approved
-    /// Let through without a choice: fail-open, monitoring only, panic mode, or
+    /// Let through without a choice: fail-open, monitoring only, promiscuous mode, or
     /// something always allowed, such as the DNS servers.
     case unasked
     case blocked
@@ -102,7 +102,7 @@ public struct DecisionCounts: Hashable, Sendable {
 
     /// "3 connections: 2 approved, 1 blocked"
     public var summary: String {
-        let parts = [(approved, "approved"), (unasked, "not asked about"), (blocked, "blocked")]
+        let parts = [(approved, "approved"), (unasked, "no decision"), (blocked, "blocked")]
             .filter { $0.0 > 0 }
         let head = total == 1 ? "1 connection" : "\(total) connections"
         return head + ": " + parts.map { "\($0.0) \($0.1)" }.joined(separator: ", ")

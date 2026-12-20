@@ -49,6 +49,15 @@ public struct AppInfo: Hashable, Codable, Sendable {
 
     /// Whether an identity, which can be a path with any name in it, is free of control
     /// characters and text-direction overrides.
+    /// False for a process that could not be identified: one that exited first, one known only
+    /// by its pid, or one that runs another program than the one that made the socket. Any
+    /// program can end up with such an identity, so no rule may match it alone.
+    public static func isIdentified(_ identity: String) -> Bool {
+        !(identity.hasPrefix("exited:") || identity.hasPrefix("pid:") || identity.hasPrefix("changed:"))
+    }
+
+    public var isIdentified: Bool { AppInfo.isIdentified(identity) }
+
     static func isValidIdentity(_ s: String) -> Bool {
         !s.isEmpty && s.unicodeScalars.count <= 1024
             && s.unicodeScalars.allSatisfy {
@@ -95,7 +104,9 @@ public enum VerdictReason: Hashable, Codable, Sendable {
     case allowList(String)
     case vpnPreset
     case vpnInterface
+    /// Promiscuous mode. Named panic in older versions.
     case panic
+    case paranoid
     case defaultAllow
     case defaultBlock
 
@@ -113,7 +124,8 @@ public enum VerdictReason: Hashable, Codable, Sendable {
         case .allowList: return "On your allow list"
         case .vpnPreset: return "VPN preset"
         case .vpnInterface: return "VPN interface"
-        case .panic: return "Panic mode (allow all)"
+        case .panic: return "Promiscuous mode (allow all)"
+        case .paranoid: return "Paranoid mode (block all)"
         case .defaultAllow: return "No rule (fail-open)"
         case .defaultBlock: return "No rule (fail-closed)"
         }
@@ -249,6 +261,26 @@ public enum PromptDecision: Hashable, Codable, Sendable {
     case block(PromptScope)
     /// Block for the asking app only.
     case blockForApp(PromptScope)
+    /// Blocks this address for the asking app for 15 minutes, then asks again.
+    case blockOnce
+    /// No decision. The connection goes on as if unanswered, and the next one asks again.
+    case ignoreOnce
+    /// No decision, and no questions about this destination from this app until then.
+    case ignoreUntil(Date)
+    case allowUntil(PromptScope, Date)
+    case blockUntil(PromptScope, appOnly: Bool, Date)
+
+    /// The shortest and longest time an answer can be for.
+    public static let shortest: TimeInterval = 60
+    public static let longest: TimeInterval = 366 * 86400
+
+    /// The end time, if this is an answer for a while.
+    public var until: Date? {
+        switch self {
+        case .ignoreUntil(let d), .allowUntil(_, let d), .blockUntil(_, _, let d): return d
+        default: return nil
+        }
+    }
 }
 
 public struct PromptRequest: Hashable, Codable, Identifiable, Sendable {

@@ -16,13 +16,24 @@
         func reset() { view?.camera = MapCamera() }
     }
 
+    /// What colours the countries: the blocked countries, or a mode that settles every country.
+    enum CountryFill: Equatable {
+        case blockedOnly
+        /// Promiscuous mode.
+        case allowAll
+        /// Paranoid mode.
+        case blockAll
+
+        init(_ c: Config) { self = c.panic ? .allowAll : c.paranoid ? .blockAll : .blockedOnly }
+    }
+
     struct WorldMapRepresentable: NSViewRepresentable {
         let map: WorldMap?
         let counts: [MapPlace: DecisionCounts]
         let blocked: Set<String>
+        var fill = CountryFill.blockedOnly
         let selected: MapSelection?
         let colors: MapColors
-        let live: Bool
         let home: (lon: Double, lat: Double)?
         let client: DaemonClient
         let geo: GeoNames
@@ -47,9 +58,13 @@
         func updateNSView(_ v: WorldMapNSView, context: Context) {
             v.onSelect = onSelect
             // This runs for every new connection. Redraw only for a visible change.
-            if v.blocked != blocked || v.selected != selected || v.counts != counts {
+            if v.blocked != blocked || v.fill != fill || v.selected != selected || v.counts != counts
+                || v.colors != colors
+            {
                 v.counts = counts
+                v.colors = colors
                 v.blocked = blocked
+                v.fill = fill
                 v.selected = selected
                 v.needsDisplay = true
             }
@@ -61,7 +76,6 @@
                 v.overlay?.home = home
                 v.overlay?.needsDisplay = true
             }
-            v.overlay?.enabled = live
         }
     }
 
@@ -70,7 +84,9 @@
         var map: WorldMap? { didSet { world = nil } }
         var geo: GeoNames?
         var counts: [MapPlace: DecisionCounts] = [:]
+        var colors = MapColors()
         var blocked: Set<String> = []
+        var fill = CountryFill.blockedOnly
         var selected: MapSelection?
         var zoomable = false
         var start: (factor: Double, lon: Double, lat: Double)?
@@ -93,6 +109,11 @@
         private var tracking = false
 
         override var isFlipped: Bool { true }
+
+        var sea: NSColor { colors.sea?.nsColor ?? WorldMapNSView.ocean }
+        private var land: NSColor { colors.land?.nsColor ?? WorldMapNSView.land }
+        private var allowedLand: NSColor { (colors.allowedLand ?? MapColors.approved).nsColor }
+        private var blockedLand: NSColor { (colors.blockedLand ?? MapColors.blocked).nsColor }
 
         /// Adds live traffic on top of the map.
         func addTraffic(from client: DaemonClient, geo: GeoNames) {
@@ -147,16 +168,23 @@
                 zoom(by: s.factor, at: point(lon: s.lon, lat: s.lat, in: mapRect()))
             }
             let r = mapRect()
-            WorldMapNSView.ocean.setFill()
-            bounds.fill()
             ctx.saveGState()
             ctx.clip(to: bounds)
+            // Sea from side to side, but not past the poles, where the map ends.
+            ctx.setFillColor(sea.cgColor)
+            ctx.fill(CGRect(x: bounds.minX, y: r.minY, width: bounds.width, height: r.height))
             if world == nil { world = MapShapes(map) }
             let detail = camera.zoom > 2 ? geo?.detail : nil
             (detail?.shapes ?? world)?.draw(in: ctx, at: r, visible: bounds) { code in
-                if blocked.contains(code) { return MapColors.blocked.nsColor.withAlphaComponent(0.28) }
-                if code == selected?.country { return NSColor.controlAccentColor.withAlphaComponent(0.28) }
-                return WorldMapNSView.land
+                // Solid colours, so the sea does not show through.
+                let fill: NSColor
+                switch self.fill {
+                case .allowAll: fill = allowedLand
+                case .blockAll: fill = blockedLand
+                case .blockedOnly: fill = blocked.contains(code) ? blockedLand : land
+                }
+                guard code == selected?.country else { return fill }
+                return fill.blended(withFraction: 0.35, of: .controlAccentColor) ?? fill
             }
             if camera.zoom > 2.5 { detail?.drawStates(in: ctx, at: r, visible: bounds) }
 
@@ -173,29 +201,43 @@
         }
 
         private func draw(_ d: MapDot, in ctx: CGContext) {
-            let centre = CGPoint(x: d.x, y: d.y), radius = CGFloat(d.radius)
-            let box = CGRect(x: centre.x - radius, y: centre.y - radius, width: radius * 2, height: radius * 2)
             let parts = Decision.allCases.filter { d.counts[$0] > 0 }
+            // A dot of several kinds takes the shape of the commonest.
+            guard let main = parts.max(by: { d.counts[$0] < d.counts[$1] }) else { return }
+            let style = colors[main].marker
+            let centre = CGPoint(x: d.x, y: d.y), radius = CGFloat(d.radius * style.size.scale)
+            let outline = style.path(at: centre, radius: radius)
             if parts.count == 1 {
-                ctx.setFillColor(MapColors.color(parts[0]).nsColor.cgColor)
-                ctx.fillEllipse(in: box)
+                ctx.setFillColor(colors.color(parts[0]).nsColor.cgColor)
+                ctx.addPath(outline)
+                ctx.fillPath()
             } else {
                 // A pie, with a slice for each kind.
+                ctx.saveGState()
+                ctx.addPath(outline)
+                ctx.clip()
                 var angle = -CGFloat.pi / 2
                 for p in parts {
                     let end = angle + 2 * .pi * CGFloat(d.counts[p]) / CGFloat(d.counts.total)
                     ctx.move(to: centre)
-                    ctx.addArc(center: centre, radius: radius, startAngle: angle, endAngle: end, clockwise: false)
+                    ctx.addArc(center: centre, radius: radius * 2, startAngle: angle, endAngle: end, clockwise: false)
                     ctx.closePath()
-                    ctx.setFillColor(MapColors.color(p).nsColor.cgColor)
+                    ctx.setFillColor(colors.color(p).nsColor.cgColor)
                     ctx.fillPath()
                     angle = end
                 }
+                ctx.restoreGState()
             }
             let isSelected = selected?.places.first.map(d.places.contains) == true
-            ctx.setStrokeColor((isSelected ? NSColor.labelColor : WorldMapNSView.ocean).cgColor)
-            ctx.setLineWidth(isSelected ? 2 : 1)
-            ctx.strokeEllipse(in: box)
+            if isSelected || style.border != .none {
+                ctx.setStrokeColor(
+                    isSelected
+                        ? NSColor.labelColor.cgColor : (style.borderColor?.nsColor ?? sea).cgColor)
+                ctx.setLineWidth(isSelected ? max(2, CGFloat(style.border.width)) : CGFloat(style.border.width))
+                ctx.setLineJoin(.round)
+                ctx.addPath(outline)
+                ctx.strokePath()
+            }
             // A mark, so that colour is not the only sign.
             guard parts.count == 1, radius > 3, parts[0] != .unasked else { return }
             let s = radius * 0.4
@@ -249,12 +291,12 @@
         static let ocean = NSColor(name: nil) { a in
             a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
                 ? NSColor(calibratedWhite: 0.13, alpha: 1)
-                : NSColor(calibratedRed: 0.97, green: 0.98, blue: 0.99, alpha: 1)
+                : NSColor(calibratedRed: 0.95, green: 0.97, blue: 0.99, alpha: 1)
         }
         static let land = NSColor(name: nil) { a in
             a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
                 ? NSColor(calibratedWhite: 0.27, alpha: 1)
-                : NSColor(calibratedRed: 0.88, green: 0.9, blue: 0.92, alpha: 1)
+                : NSColor(calibratedRed: 0.78, green: 0.81, blue: 0.85, alpha: 1)
         }
         static let border = NSColor(name: nil) { a in
             a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -358,6 +400,7 @@
     /// Country outlines, made once at a fixed size and scaled to the view.
     final class MapShapes {
         static let width: CGFloat = 1000
+        static let height = width / CGFloat(Robinson.aspect)
         /// Large ones first, so that a country inside another, such as Lesotho, is drawn on top.
         private let countries: [(code: String, path: CGPath, box: CGRect)]
 
@@ -374,7 +417,7 @@
             path.addLines(
                 between: points.map {
                     let p = Robinson.project(lon: $0.0, lat: $0.1)
-                    return CGPoint(x: CGFloat(p.x) * width, y: CGFloat(p.y) * width / CGFloat(Robinson.aspect))
+                    return CGPoint(x: CGFloat(p.x) * width, y: CGFloat(p.y) * height)
                 })
             if closed { path.closeSubpath() }
         }
@@ -383,14 +426,15 @@
         static func scaled(
             _ ctx: CGContext, at r: CGRect, visible: CGRect, _ body: (_ visible: CGRect, _ point: CGFloat) -> Void
         ) {
-            let scale = r.width / width
+            // The map may be drawn a little taller than its true shape.
+            let sx = r.width / width, sy = r.height / height
             ctx.saveGState()
             ctx.translateBy(x: r.minX, y: r.minY)
-            ctx.scaleBy(x: scale, y: scale)
+            ctx.scaleBy(x: sx, y: sy)
             body(
                 CGRect(
-                    x: (visible.minX - r.minX) / scale, y: (visible.minY - r.minY) / scale,
-                    width: visible.width / scale, height: visible.height / scale), 1 / scale)
+                    x: (visible.minX - r.minX) / sx, y: (visible.minY - r.minY) / sy,
+                    width: visible.width / sx, height: visible.height / sy), 1 / sx)
             ctx.restoreGState()
         }
 
@@ -407,8 +451,8 @@
         }
 
         func country(at p: CGPoint, map r: CGRect) -> String? {
-            let scale = r.width / MapShapes.width
-            let q = CGPoint(x: (p.x - r.minX) / scale, y: (p.y - r.minY) / scale)
+            let q = CGPoint(
+                x: (p.x - r.minX) / (r.width / MapShapes.width), y: (p.y - r.minY) / (r.height / MapShapes.height))
             return countries.last { $0.box.contains(q) && $0.path.contains(q) }?.code
         }
     }
@@ -447,6 +491,20 @@
                     ctx.strokePath()
                 }
             }
+        }
+    }
+
+    extension MarkerStyle {
+        /// The marker's outline, drawn the same on both maps and in the legend.
+        func path(at c: CGPoint, radius r: CGFloat) -> CGPath {
+            let p = CGMutablePath()
+            if let corners = corners(radius: Double(r)) {
+                p.addLines(between: corners.map { CGPoint(x: c.x + CGFloat($0.x), y: c.y + CGFloat($0.y)) })
+                p.closeSubpath()
+            } else {
+                p.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+            }
+            return p
         }
     }
 #endif

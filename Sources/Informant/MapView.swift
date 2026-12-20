@@ -11,10 +11,9 @@
         @ObservedObject var client: DaemonClient
         @ObservedObject var prefs: Preferences
         let geo: GeoNames
-        @ViewState private var hours: Double = 1
+        private let hours: Double = 1
         @ViewState private var counts: [MapPlace: DecisionCounts] = [:]
         @ViewState private var selected: MapSelection?
-        @ViewState private var loadedAt = Date.distantPast
         @ViewState private var control = MapControl()
         @ViewState private var panel: Panel?
         private let refresh = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
@@ -34,13 +33,8 @@
         var body: some View {
             VStack(spacing: 0) {
                 HStack {
-                    Picker("Window", selection: $hours) {
-                        Text("Last hour").tag(1.0)
-                        Text("24 hours").tag(24.0)
-                        Text("7 days").tag(168.0)
-                    }.frame(width: 220)
+                    Text("Last hour").foregroundColor(.secondary)
                     Spacer()
-                    Toggle("Live traffic", isOn: $prefs.liveTraffic)
                     panelButton("Connections", .connections)
                     panelButton("Map settings", .options)
                 }
@@ -49,12 +43,12 @@
                     VStack(alignment: .leading) {
                         WorldMapRepresentable(
                             map: geo.map, counts: counts,
-                            blocked: Set(client.config.settings.blockedCountries),
-                            selected: selected, colors: prefs.mapColors, live: prefs.liveTraffic,
+                            blocked: Set(client.config.settings.blockedCountries), fill: CountryFill(client.config),
+                            selected: selected, colors: prefs.mapColors,
                             home: prefs.home(geo), client: client, geo: geo, control: control
                         ) { selected = $0 }
                         .overlay(zoomButtons, alignment: .bottomTrailing)
-                        Legend(colors: prefs.mapColors, live: prefs.liveTraffic).font(.title3)
+                        Legend(colors: prefs.mapColors).font(.title3)
                         Text(
                             "Scroll or pinch to zoom in to states and towns, and drag to move. Click a dot or a country to see which apps talk to it. Dots mark the town a server is in, as far as its address tells, or the middle of the country if only that is known. Bigger dots mean more connections. Thicker arrows mean more data right now."
                         )
@@ -76,10 +70,8 @@
                 }
             }
             .onAppear(perform: load)
-            .onChange(of: hours) { _ in load() }
             .onReceive(refresh) { _ in
-                // Longer periods take more work to count and change less.
-                if hours <= 1 || Date().timeIntervalSince(loadedAt) > 60 { load() }
+                load()
             }
         }
 
@@ -108,16 +100,13 @@
         }
 
         private func load() {
-            loadedAt = Date()
-            let wanted = hours
-            client.history.placeCounts(hours: hours, geo: geo) { if wanted == hours { counts = $0 } }
+            client.history.placeCounts(hours: hours, geo: geo) { counts = $0 }
         }
     }
 
     /// What the colours mean. The font is set from outside.
     struct Legend: View {
         let colors: MapColors
-        let live: Bool
         var minimum: CGFloat = 170
 
         var body: some View {
@@ -125,26 +114,19 @@
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: minimum), alignment: .leading)], alignment: .leading, spacing: 8
             ) {
-                item("checkmark.circle.fill", MapColors.approved.color, "approved")
+                item(colors.approvedStyle.marker, colors.color(.approved).color, "Approved")
                     .help("Allowed by a rule, a list or your answer")
-                item("xmark.circle.fill", MapColors.blocked.color, "blocked")
-                item("circle.fill", MapColors.unasked.color, "not asked about")
-                    .help("Let through without a decision: fail-open, monitoring only or panic mode")
-                if live {
-                    if colors.mode == .direction {
-                        item("arrow.right", colors.outbound.color, "outbound")
-                        item("arrow.right", colors.inbound.color, "inbound")
-                    } else {
-                        item("arrow.right", .secondary, "coloured by country")
-                    }
-                }
+                item(colors.blockedStyle.marker, colors.color(.blocked).color, "Blocked")
+                item(colors.unaskedStyle.marker, colors.color(.unasked).color, "No Decision")
+                    .help("Let through without a decision: fail-open, monitoring only or promiscuous mode")
+                item(colors.you, colors.you.color?.color ?? .primary, "You").help("Where this Mac is")
             }
             .padding(.vertical, 4)
         }
 
-        private func item(_ symbol: String, _ color: Color, _ label: String) -> some View {
+        private func item(_ marker: MarkerStyle, _ color: Color, _ label: String) -> some View {
             HStack(spacing: 8) {
-                Image(systemName: symbol).foregroundColor(color)
+                MarkerIcon(style: marker, fill: color)
                 Text(label)
             }
         }
@@ -155,53 +137,112 @@
         @ObservedObject var prefs: Preferences
         let geo: GeoNames
         let close: () -> Void
+        @ViewState private var part = Part.approved
+
+        /// One part of the map is shown at a time.
+        enum Part: String, CaseIterable {
+            case approved = "Approved connections"
+            case blocked = "Blocked connections"
+            case unasked = "Connections with no decision"
+            case you = "Your Mac"
+            case traffic = "Markers moving along lines"
+            case landAndSea = "Countries and sea"
+            case countries = "Line colours for one country"
+            case location = "Where your Mac is"
+        }
 
         var body: some View {
-            let colors = prefs.mapColors
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("Traffic colours").font(.headline)
+                        Text("Map settings").font(.headline)
                         Spacer()
                         Button("Close", action: close).controlSize(.small)
                     }
-                    Picker("Colour by", selection: $prefs.mapColors.mode) {
-                        Text("Direction").tag(MapColors.Mode.direction)
-                        Text("Country").tag(MapColors.Mode.country)
+                    Text("For both maps.").font(.caption).foregroundColor(.secondary)
+                    Picker("Change", selection: $part) {
+                        ForEach(Part.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
-                    .pickerStyle(SegmentedPickerStyle()).labelsHidden()
-                    if colors.mode == .country {
-                        ForEach(colors.countries.keys.sorted { geo.name($0) < geo.name($1) }, id: \.self) { code in
-                            CountryColorRow(prefs: prefs, name: geo.name(code), code: code)
-                        }
-                        Picker("Add", selection: Binding<String>(get: { "" }, set: add)) {
-                            Text("Choose a country").tag("")
-                            ForEach(geo.allCodes.filter { colors.countries[$0] == nil }, id: \.self) {
-                                Text(geo.name($0)).tag($0)
-                            }
-                        }
-                        Text("All other countries").font(.caption).foregroundColor(.secondary)
-                    }
-                    ColorWell(title: "From you (outbound)", color: colors.outbound) { prefs.mapColors.outbound = $0 }
-                    ColorWell(title: "To you (inbound)", color: colors.inbound) { prefs.mapColors.inbound = $0 }
-                    Text(
-                        "Dots and blocked connections have fixed colours: green for approved, red for blocked, blue for not asked about."
-                    )
-                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button("Reset colours") {
-                        var c = MapColors()
-                        c.mode = colors.mode
-                        prefs.mapColors = c
-                    }
+                    .labelsHidden()
                     Divider()
-                    location
+                    editor
+                    if part != .location {
+                        Divider()
+                        Button("Reset to the defaults", action: reset)
+                    }
                 }
                 .padding(8)
             }
         }
 
+        @ViewBuilder private var editor: some View {
+            let colors = prefs.mapColors
+            switch part {
+            case .approved:
+                DecisionEditor(style: $prefs.mapColors.approvedStyle, decision: .approved)
+            case .blocked:
+                DecisionEditor(style: $prefs.mapColors.blockedStyle, decision: .blocked)
+            case .unasked:
+                DecisionEditor(style: $prefs.mapColors.unaskedStyle, decision: .unasked)
+            case .you:
+                Text("The marker where your Mac is.").font(.caption).foregroundColor(.secondary)
+                MarkerEditor(
+                    style: $prefs.mapColors.you,
+                    color: colors.you.color ?? HexColor(NSColor.labelColor.cgColor) ?? HexColor(hex: "#000000")!
+                )
+            case .traffic:
+                TrafficEditor(style: $prefs.mapColors.traffic)
+            case .landAndSea:
+                ColorWell(
+                    title: "Countries", color: colors.land ?? HexColor(WorldMapNSView.land.cgColor) ?? MapColors.unasked
+                ) { prefs.mapColors.land = $0 }
+                ColorWell(title: "Blocked countries", color: colors.blockedLand ?? MapColors.blocked) {
+                    prefs.mapColors.blockedLand = $0
+                }
+                ColorWell(title: "All, in promiscuous mode", color: colors.allowedLand ?? MapColors.approved) {
+                    prefs.mapColors.allowedLand = $0
+                }
+                Text("In paranoid mode every country has the colour of blocked countries.")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                ColorWell(
+                    title: "Sea", color: colors.sea ?? HexColor(WorldMapNSView.ocean.cgColor) ?? MapColors.unasked
+                ) { prefs.mapColors.sea = $0 }
+            case .countries:
+                Text("Gives the lines to a country colours of their own. Blocked lines stay red.")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(colors.countries.keys.sorted { geo.name($0) < geo.name($1) }, id: \.self) { code in
+                    CountryColorRow(prefs: prefs, name: geo.name(code), code: code)
+                }
+                Picker("Add", selection: Binding<String>(get: { "" }, set: add)) {
+                    Text("Choose a country").tag("")
+                    ForEach(geo.allCodes.filter { colors.countries[$0] == nil }, id: \.self) {
+                        Text(geo.name($0)).tag($0)
+                    }
+                }
+            case .location:
+                location
+            }
+        }
+
+        private func reset() {
+            let d = MapColors()
+            switch part {
+            case .approved: prefs.mapColors.approvedStyle = d.approvedStyle
+            case .blocked: prefs.mapColors.blockedStyle = d.blockedStyle
+            case .unasked: prefs.mapColors.unaskedStyle = d.unaskedStyle
+            case .you: prefs.mapColors.you = d.you
+            case .traffic: prefs.mapColors.traffic = d.traffic
+            case .landAndSea:
+                prefs.mapColors.land = nil
+                prefs.mapColors.allowedLand = nil
+                prefs.mapColors.blockedLand = nil
+                prefs.mapColors.sea = nil
+            case .countries: prefs.mapColors.countries = d.countries
+            case .location: break
+            }
+        }
+
         @ViewBuilder private var location: some View {
-            Text("Your location").font(.headline)
             Picker("Your location", selection: $prefs.homeCountry) {
                 Text("Automatic").tag(String?.none)
                 ForEach(geo.allCodes, id: \.self) { Text(geo.name($0)).tag(Optional($0)) }
@@ -217,7 +258,112 @@
 
         private func add(_ code: String) {
             guard !code.isEmpty else { return }
-            prefs.mapColors.set(prefs.mapColors.outbound, .outbound, country: code)
+            prefs.mapColors.set(MapColors.newCountry, .outbound, country: code)
+        }
+    }
+
+    /// A decision's marker, and its arrows each way.
+    private struct DecisionEditor: View {
+        @Binding var style: DecisionStyle
+        let decision: Decision
+
+        var body: some View {
+            Text("The dot at each place, and the colour of the lines to it.").font(.caption).foregroundColor(.secondary)
+            MarkerEditor(style: $style.marker, color: style.marker.color ?? MapColors.color(decision))
+            if decision == .blocked {
+                ColorWell(title: "Line colour", color: style.outbound) { style.outbound = $0 }
+            } else {
+                ColorWell(title: "Line when receiving", color: style.inbound) { style.inbound = $0 }
+                ColorWell(title: "Line when sending", color: style.outbound) { style.outbound = $0 }
+            }
+        }
+    }
+
+    /// Shape, size, border and colours of a marker.
+    private struct MarkerEditor: View {
+        @Binding var style: MarkerStyle
+        /// The colour it has now.
+        let color: HexColor
+
+        var body: some View {
+            Picker("Shape", selection: $style.shape) {
+                ForEach(MarkerStyle.Shape.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
+            }
+            Picker("Size", selection: $style.size) {
+                ForEach(MarkerStyle.Size.allCases, id: \.self) { Text(MarkerEditor.name($0.rawValue)).tag($0) }
+            }
+            Picker("Border width", selection: $style.border) {
+                ForEach(MarkerStyle.Border.allCases, id: \.self) { Text(MarkerEditor.name($0.rawValue)).tag($0) }
+            }
+            ColorWell(title: "Colour", color: color) { style.color = $0 }
+            if style.border != .none {
+                ColorWell(
+                    title: "Border colour",
+                    color: style.borderColor ?? HexColor(WorldMapNSView.ocean.cgColor) ?? HexColor(hex: "#ffffff")!
+                ) { style.borderColor = $0 }
+            }
+        }
+
+        static func name(_ raw: String) -> String { raw == "extraLarge" ? "Extra large" : raw.capitalized }
+    }
+
+    /// The lines of live traffic, and the marker that travels along them.
+    private struct TrafficEditor: View {
+        @Binding var style: TrafficStyle
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("The marker that moves along each line while data flows, in the line's colour.")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                Picker("Shape", selection: $style.shape) {
+                    ForEach(TrafficStyle.Shape.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
+                }
+                Picker("Size", selection: $style.size) {
+                    ForEach(MarkerStyle.Size.allCases, id: \.self) { Text(MarkerEditor.name($0.rawValue)).tag($0) }
+                }
+                Picker("Border width", selection: $style.border) {
+                    ForEach(MarkerStyle.Border.allCases, id: \.self) { Text(MarkerEditor.name($0.rawValue)).tag($0) }
+                }
+                if style.border != .none {
+                    ColorWell(title: "Border colour", color: style.borderColor ?? HexColor(hex: "#ffffff")!) {
+                        style.borderColor = $0
+                    }
+                }
+                Picker("Line thickness", selection: $style.trail) {
+                    ForEach(TrafficStyle.Trail.allCases, id: \.self) {
+                        Text($0 == .extraThick ? "Extra thick" : $0.rawValue.capitalized).tag($0)
+                    }
+                }
+                Picker("Stays on the map for", selection: $style.stay) {
+                    ForEach(TrafficStyle.stays, id: \.self) { Text("\(Int($0)) seconds").tag($0) }
+                }
+                .help("How long a line stays on the map after its traffic stops")
+            }
+        }
+    }
+
+    /// A marker as in the legend.
+    struct MarkerIcon: View {
+        let style: MarkerStyle
+        let fill: Color
+
+        var body: some View {
+            let outline = MarkerOutline(style: style)
+            return outline.fill(fill)
+                .overlay(
+                    outline.stroke(
+                        style.borderColor?.color ?? Color.clear, lineWidth: CGFloat(min(2, style.border.width)))
+                )
+                .frame(width: CGFloat(10 * style.size.scale), height: CGFloat(10 * style.size.scale))
+                .frame(width: 20, height: 20)
+        }
+    }
+
+    private struct MarkerOutline: Shape {
+        let style: MarkerStyle
+
+        func path(in rect: CGRect) -> Path {
+            Path(style.path(at: CGPoint(x: rect.midX, y: rect.midY), radius: min(rect.width, rect.height) / 2.5))
         }
     }
 
@@ -238,10 +384,10 @@
                     }
                 }
                 HStack {
-                    ColorWell(title: "Going to", color: c?.to ?? prefs.mapColors.outbound) {
+                    ColorWell(title: "Going to", color: c?.to ?? MapColors.newCountry) {
                         prefs.mapColors.set($0, .outbound, country: code)
                     }
-                    ColorWell(title: "Coming from", color: c?.source ?? prefs.mapColors.inbound) {
+                    ColorWell(title: "Coming from", color: c?.source ?? MapColors.newCountry) {
                         prefs.mapColors.set($0, .inbound, country: code)
                     }
                 }

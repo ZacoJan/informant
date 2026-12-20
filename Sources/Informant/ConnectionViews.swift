@@ -41,8 +41,9 @@
         @ObservedObject var client: DaemonClient
         let colors: MapColors
         let geo: GeoNames
+        /// The latest connections shown.
+        var limit = 100
         let close: () -> Void
-        private let limit = 300
 
         var body: some View {
             VStack(alignment: .leading, spacing: 8) {
@@ -52,7 +53,7 @@
                     Button("Close", action: close).controlSize(.small)
                 }
                 Text(
-                    "Green was approved, red was blocked, blue was not asked about. The arrow shows the direction. Right-click one to block or allow it."
+                    "Green is approved, red is blocked, grey has no decision. ↑ mostly sent, ↓ mostly received. Right-click one to block or allow it."
                 )
                 .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                 if client.flows.isEmpty { Text("Nothing yet.").foregroundColor(.secondary) }
@@ -66,9 +67,9 @@
         }
 
         private func row(_ e: FlowEvent) -> some View {
-            // Local connections are not on the map, so they have no colour.
+            // The colour of its line on the map, for the symbol and the box. Local connections
+            // are not on the map, so they have no colour.
             let arrow = colors.arrow(of: e)?.color ?? .secondary
-            let tint = e.country == nil && e.verdict.allowed ? .secondary : MapColors.color(e.verdict.decision).color
             return HStack(alignment: .top, spacing: 8) {
                 Image(systemName: symbol(e)).foregroundColor(arrow).help(meaning(e))
                 VStack(alignment: .leading, spacing: 2) {
@@ -83,7 +84,7 @@
                 }
             }
             .padding(6)
-            .background(tint.opacity(0.14)).cornerRadius(6)
+            .background(arrow.opacity(0.14)).cornerRadius(6)
             .contentShape(Rectangle())
             .contextMenu { ConnectionMenu(client: client, flow: e) }
         }

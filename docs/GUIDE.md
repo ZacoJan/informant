@@ -4,12 +4,12 @@ Everything Informant does, how it works and what it can't do. For a quick start,
 
 ## Features
 - **Per-app connection monitor.** See every TCP/UDP connection with the app, code-signing identity, hostname, country and traffic.
-- **Ask mode.** A prompt appears for each new app → destination pair: *Allow once*, *Allow*, or *Block*. A choice can cover the website (every server it uses), the whole domain, one address, the nearby network (256 addresses), a wider network (65,536), the whole country, or everything the app connects to. *Block* can apply to every app or only the one asking. When several connections are waiting, *+N more* lists them all, grouped by app.
+- **Ask mode.** A prompt appears for each new app → destination pair: *Ignore*, *Allow* or *Block*, for *Once*, *1 hour*, *1 day*, *1 week*, a custom time or *Always*. *Once* answers only now: *Allow* lets the app through without asking again for a while, *Block* closes that address to the app for 15 minutes, and *Ignore* asks again next time. A timed answer ends by itself, within half a minute of its time, and is listed under *Rules* until then. Timed *Ignore* asks nothing about that destination until then, and *Rules → Not asking about* can end it sooner. A country can only be blocked for good. A choice can cover the website (every server it uses), the whole domain, one address, the nearby network (256 addresses), a wider network (65,536), the whole country, or everything the app connects to. *Block* can apply to every app or only the one asking. What a prompt starts with (what it applies to, which apps a block covers, and for how long) is set in *Settings → Popups start with*. When several connections are waiting, *+N more* lists them all, grouped by app.
 - **Rules for everyone, or per app.** Add a rule for a website, an address or a range of addresses in plain language, or type CIDR notation such as `210.0.0.0/18`. Each app can also be set to allow or block everything else, for example "allow 10.0.0.1, block the rest".
 - **Statistics.** Top countries, apps, kinds of traffic and protocols, data volume and the busiest times of day, over 24 hours, 7 days or 30 days. Only totals are stored, on your Mac.
 - **Offline world map.** Each destination is plotted at its town or state, as far as its address tells, or in the middle of the country if only that is known. Scroll to zoom in to states and towns. Location and map data ship with the app, so no lookups leave your Mac. Address locations are estimates: a big content network may answer from somewhere closer than the map shows, and through a VPN traffic really leaves at the VPN server.
-- **Colours that mean something.** Green dots were approved by you, red ones blocked, and blue ones let through without asking (fail-open or monitoring only).
-- **Live traffic.** Arrows fly between you and each place while data moves, and get thicker with volume: purple for inbound, blue for outbound. You can change both, or give countries their own colours. Your position comes from the Mac's time zone, or you can set it.
+- **Colours that mean something.** Green was approved by you, red was blocked, and grey was let through without a decision (fail-open or monitoring only). Countries are grey, and red if you blocked them. In promiscuous mode every country is green, and in paranoid mode every country is red.
+- **Live traffic.** Lines join you and each place while data moves, and get thicker with volume. A marker travels along each line: away from your Mac when sending, towards it when receiving. Lines have the same colours as dots. In Map settings you can change the marker's shape, size and border, how thick the lines are and how long they stay, and give countries their own colours. Your position comes from the Mac's time zone, or you can set it.
 - **Light and dark.** Follows macOS, or choose one in Settings.
 - **Country blocklist.** Block any country, from the list or straight from the map.
 - **Threat intelligence (opt-in).** Block known attacker servers (C2IntelFeeds, abuse.ch Feodo Tracker), criminal-run address ranges and whole networks (Spamhaus DROP, DROPv6 and ASN-DROP), and compromised hosts (Emerging Threats, FireHOL level 1).
@@ -35,7 +35,7 @@ Everything Informant does, how it works and what it can't do. For a quick start,
 
 **Safety nets:**
 - Switching to fail-closed reverts after 60 seconds unless you confirm that your connection still works.
-- The menu bar has **Panic: allow all traffic**.
+- The menu bar has **Promiscuous: allow all traffic**, which turns the hat green. **Paranoid: block all traffic** does the opposite: everything stops, even what you allowed, apart from this Mac talking to itself and getting its network address. The hat turns red. Paranoid mode ends if Informant is removed or stops.
 - A reboot clears every rule until the daemon reloads them.
 - `sudo pfctl -a com.apple/informant -F all` removes all rules instantly.
 
@@ -76,27 +76,13 @@ You don't need git, Xcode or an Apple Developer account. Files downloaded with `
 
 ## Development
 ```sh
-swift build           # all targets
-swift test            # core, DNS parser, GeoIP and map tests (also run on Linux)
-scripts/bundle.sh     # release build + ad-hoc signed app bundle in dist/
-swift format --in-place --recursive Sources Tests   # formatting (CI checks it)
+swift build               # all targets
+scripts/bundle.sh         # release build + ad-hoc signed app bundle in dist/
+swift format --in-place --recursive Package.swift Sources   # formatting (CI checks it)
 scripts/check-compat.sh   # still builds without Xcode (CI checks it)
+Informant --cli render <dir>   # every screen, light and dark, with sample data, as PNG
 ```
-CI runs the unit tests on Linux (with a coverage report) and macOS. It then installs Informant on a macOS runner and drives it through `Informant --cli`, the same XPC path the app uses, checking end to end:
-- **XPC trust:** only the pinned app at `/Applications` can connect. A copy elsewhere, a re-signed app, or the pinned hash without the hardened runtime are all rejected. Changes without admin approval are refused.
-- **Monitoring:** the NetworkStatistics monitor reports each connection with its app, hostname (from matched DNS) and country.
-- **Ask mode:** prompts arrive and are answered, and *Block* cuts the destination.
-- **Blocking:** domain, IP, country and threat-feed blocking are enforced by pf, and panic mode lifts them.
-- **Rules for one app:** only that app is cut off, also mid-download, and a self-signed program cannot pass as another app.
-- **Lists and statistics:** imported block and allow lists and networks by number reach pf, and traffic totals add up.
-- **Fail-closed:** it reverts by itself after 60 seconds, survives the daemon being killed, and the recovery command works.
-- **Recovery:** pf and the anchor are restored if something removes them, and another program's main pf ruleset is left alone.
-- **Helpers:** the DNS helper restarts after a crash and after network changes, runs as `nobody`, and its sandbox stops it from reconfiguring packet capture.
-- **Prompt decisions:** allow always, block a whole country, unanswered prompts expiring, and a held fail-closed connection released by *Allow once*.
-- **Hostile input:** malformed, oversized and forged-authorization requests are refused; a missing pin locks everyone out; a tampered (group-writable) helper is never started; a corrupt config falls back to fail-open.
-- **Fallbacks:** the libproc polling monitor, an empty main pf ruleset, and the revert deadline surviving a daemon restart.
-- **Lifecycle:** the daemon refuses to run without root, stops within seconds, and uninstall leaves nothing behind.
-- **UI:** every screen, banner and alert, light and dark, is rendered to PNG (`Informant --cli render <dir>`). The real app is also driven through macOS UI scripting (status menu, a prompt's *Block* button, the fail-closed confirmation, a cancelled admin prompt) and screenshotted. Images are uploaded as a CI artifact.
+CI checks that each change is formatted and builds on Linux and macOS. Changes are tested before they are pushed.
 
 Layout:
 - `Sources/InformantCore`: rules, CIDR math, policy evaluation, pf rule compiler, feed parsing, IPC types

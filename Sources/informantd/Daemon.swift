@@ -9,7 +9,7 @@
     /// The daemon's state. Everything here runs on `Daemon.queue`.
     final class Daemon {
         static let queue = DispatchQueue(label: "com.informant.daemon")
-        static let version = "0.2.1"
+        static let version = "0.2.2"
 
         private(set) var config = Config()
         private let pf = PFController()
@@ -59,7 +59,10 @@
             var countedOut: UInt64 = 0
         }
         private var flows: [String: Tracked] = [:]
-        private var maxFlows = 50_000
+        private static let maxFlows = 50_000
+        /// Connections left out because the table was full, so they are not counted again
+        /// as new on every refresh.
+        private var overflow = Set<String>()
         /// What the live map shows.
         private var live = ActiveTraffic()
         private var recent = Ring<FlowEvent>(capacity: 4096)
@@ -128,8 +131,10 @@
             refreshFeeds(force: false)
             refreshNetworks()
 
+            // Nobody could confirm it across a restart, and a daemon that keeps crashing would
+            // otherwise never reach the 60 seconds.
             if config.settings.enforcement == .failClosed && !config.failClosedConfirmed {
-                armFailClosedRevert()
+                revertFailClosed(reason: "restarted before fail-closed was confirmed")
             }
             os_log(
                 "informantd %{public}@ started (monitor: %{public}@)", log: log, type: .info, Daemon.version,
@@ -140,8 +145,11 @@
         func shutdown() {
             dnsHelper?.stop()
             saveStatistics()
-            // Fail-closed that nobody confirmed may have cut the connection.
-            if config.settings.enforcement == .failOpen || config.panic || !config.failClosedConfirmed {
+            // Fail-closed that nobody confirmed may have cut the connection. Paranoid mode
+            // must not outlive Informant.
+            if config.settings.enforcement == .failOpen || config.panic || config.paranoid
+                || !config.failClosedConfirmed
+            {
                 pf.flush()
                 pf.releaseToken()
             } else {
@@ -163,7 +171,10 @@
                         return .error(IPC.promptNotPending)
                     }
                     try apply(decision, to: prompt)
-                    resolvePrompts { $0.id == id }
+                    resolvePrompts { $0.id == id || $0.coalescingKey == prompt.coalescingKey }
+
+                case .stopIgnoring(let key):
+                    try mutateConfig { $0.ignored[key] = nil }
 
                 case .addRule(let rule):
                     let r = try rule.validated()
@@ -204,8 +215,18 @@
                     }
                     revertFailClosed(reason: "reverted by user")
 
+                // Promiscuous and paranoid mode cannot both be on.
                 case .setPanic(let on):
-                    try mutateConfig { $0.panic = on }
+                    try mutateConfig {
+                        $0.panic = on
+                        if on { $0.paranoid = false }
+                    }
+
+                case .setParanoid(let on):
+                    try mutateConfig {
+                        $0.paranoid = on
+                        if on { $0.panic = false }
+                    }
 
                 case .refreshFeeds:
                     if let last = lastForcedFeedRefresh, Date().timeIntervalSince(last) < 60 {
@@ -326,7 +347,66 @@
         private func apply(_ decision: PromptDecision, to p: PromptRequest) throws {
             let destKey = "\(p.app.pid)|\(p.hostname.map(Domain.registrable) ?? p.remote.description)"
             try checkOpensNothingBlocked(decision, p)
+            if !p.app.isIdentified {
+                switch decision {
+                case .blockForApp, .blockUntil(_, true, _), .allowAlways(.everything), .allowUntil(.everything, _):
+                    throw ValidationError(
+                        "This program could not be identified, so a rule for it alone could match any other.")
+                case .allowAlways, .allowUntil:
+                    if config.settings.approvalsPerApp {
+                        throw ValidationError(
+                            "This program could not be identified, so its approval could go to any other.")
+                    }
+                default: break
+                }
+            }
+            if let until = decision.until {
+                let wait = until.timeIntervalSinceNow
+                guard wait >= PromptDecision.shortest - 5, wait <= PromptDecision.longest + 60 else {
+                    throw ValidationError("choose a time between a minute and a year")
+                }
+            }
             switch decision {
+            case .ignoreOnce:
+                break
+            case .ignoreUntil(let until):
+                try mutateConfig { c in
+                    c.ignored = c.ignored.filter { $0.value > Date() }
+                    guard c.ignored.count < Config.maxIgnored || c.ignored[p.coalescingKey] != nil else {
+                        throw ValidationError("too many ignored destinations")
+                    }
+                    c.ignored[p.coalescingKey] = until
+                }
+            case .blockOnce:
+                // For one app if it is known, otherwise for every app.
+                let known = p.app.isIdentified
+                let rule = Rule(
+                    action: .block, target: .network(CIDR(host: p.remote.unmapped)),
+                    appIdentity: known ? p.app.identity : nil, appName: known ? p.app.displayName : nil, appOnly: known)
+                guard !Rule.protectedApps.contains(p.app.identity) else {
+                    throw ValidationError("macOS needs this service for every app's network access")
+                }
+                tempRules.append((rule, Date().addingTimeInterval(15 * 60)))
+                // Answering many at once then costs one reload.
+                rebuildPolicy(now: false)
+            case .allowUntil(let scope, let until):
+                guard let target = p.target(for: scope) else { throw ValidationError("scope not valid for allow") }
+                let rule = try Rule(
+                    action: .allow, target: target, appIdentity: p.app.identity, appName: p.app.displayName,
+                    expires: until, fromPrompt: true
+                ).validated()
+                try mutateConfig { try $0.addRule(rule) }
+            case .blockUntil(let scope, let appOnly, let until):
+                // A blocked country has no end time.
+                guard scope != .country, let target = p.target(for: scope) else {
+                    throw ValidationError("invalid scope")
+                }
+                let rule = try Rule(
+                    action: .block, target: target, appIdentity: p.app.identity, appName: p.app.displayName,
+                    appOnly: appOnly || scope == .everything, expires: until
+                ).validated()
+                try mutateConfig { try $0.addRule(rule) }
+                if scope != .everything && !rule.isAppOnly { pf.killStates(to: p.remote) }
             case .allowOnce:
                 allowOnce[destKey] = Date().addingTimeInterval(3600)
                 if !policy.evaluate(
@@ -336,7 +416,7 @@
                     if config.settings.approvalsPerApp {
                         let rule = Rule(
                             action: .allow, target: .network(CIDR(host: p.remote.unmapped)),
-                            appIdentity: p.app.identity, appName: p.app.displayName, appOnly: true)
+                            appIdentity: p.app.identity, appName: p.app.displayName, appOnly: true, fromPrompt: true)
                         tempRules.append((rule, until))
                     } else {
                         tempAllow[p.remote] = until
@@ -346,7 +426,8 @@
             case .allowAlways(let scope):
                 guard let target = p.target(for: scope) else { throw ValidationError("scope not valid for allow") }
                 let rule = try Rule(
-                    action: .allow, target: target, appIdentity: p.app.identity, appName: p.app.displayName
+                    action: .allow, target: target, appIdentity: p.app.identity, appName: p.app.displayName,
+                    fromPrompt: true
                 ).validated()
                 try mutateConfig { try $0.addRule(rule) }
             case .blockForApp(let scope):
@@ -371,7 +452,9 @@
                 }
                 if scope != .everything { pf.killStates(to: p.remote) }
             }
-            snoozed[p.coalescingKey] = Date().addingTimeInterval(60)
+            // Asks again after a minute, or once the address is open to the app again.
+            let quiet: TimeInterval = decision == .blockOnce ? 15 * 60 : 60
+            snoozed[p.coalescingKey] = Date().addingTimeInterval(quiet)
         }
 
         /// An answer needs no administrator, so it must not open what a rule or list blocks: not
@@ -379,15 +462,18 @@
         private func checkOpensNothingBlocked(_ decision: PromptDecision, _ p: PromptRequest) throws {
             let range: CIDR
             switch decision {
-            case .block, .blockForApp: return
+            case .block, .blockForApp, .blockOnce, .blockUntil, .ignoreOnce, .ignoreUntil: return
             case .allowOnce: range = CIDR(host: p.remote.unmapped)
-            case .allowAlways(let scope):
-                if case .network(let c)? = p.target(for: scope) { range = c } else { fallthrough }
-            default: range = CIDR(host: p.remote.unmapped)
+            case .allowAlways(let scope), .allowUntil(let scope, _):
+                if case .network(let c)? = p.target(for: scope) {
+                    range = c
+                } else {
+                    range = CIDR(host: p.remote.unmapped)
+                }
             }
             guard
                 policy.blocks(range)
-                    || config.rules.contains(where: {
+                    || config.effectiveRules.contains(where: {
                         guard $0.action == .block, $0.isAppOnly, $0.appIdentity == p.app.identity,
                             case .network(let c) = $0.target
                         else { return false }
@@ -402,7 +488,7 @@
         }
 
         /// Whether the user wants to be asked now.
-        private var asks: Bool { config.settings.mode == .ask && !config.panic }
+        private var asks: Bool { config.settings.mode == .ask && !config.panic && !config.paranoid }
 
         private func maybePrompt(_ e: FlowEvent) {
             guard asks else { return }
@@ -428,6 +514,7 @@
                     hostname: hostname, country: e.country, held: !e.verdict.allowed,
                     flaggedBy: v.flaggedBy.map { self.config.settings.listNames[$0] ?? $0 })
                 if let until = self.snoozed[req.coalescingKey], until > Date() { return }
+                if let until = self.config.ignored[req.coalescingKey], until > Date() { return }
                 guard !self.prompts.contains(where: { $0.coalescingKey == req.coalescingKey }) else { return }
                 if self.prompts.count >= 50 { self.dropPrompt() }
                 self.prompts.append(req)
@@ -449,6 +536,7 @@
         private func monitorEvent(_ e: FlowMonitor.Event) {
             switch e {
             case .removed(let key):
+                overflow.remove(key)
                 unconnected[key] = nil
                 setOverride(key, nil)
                 _ = finish(key)
@@ -458,8 +546,9 @@
                     if s.proto == .udp, flows[s.key] != nil { _ = finish(s.key) }
                     // Not connected yet: look up the app now, while the process exists.
                     if flows[s.key] == nil {
-                        let app = identity.info(pid: s.pid, fallbackName: s.processName).identity
-                        if s.proto == .udp, s.localPort != 0, unconnected.count < 10_000 || policy.appRules[app] != nil,
+                        let app = identity.info(pid: s.pid, fallbackName: s.processName, creator: s.creator).identity
+                        if s.proto == .udp, s.localPort != 0,
+                            unconnected.count < 10_000 || (policy.appRules[app] != nil && unconnected.count < 20_000),
                             unconnected[s.key]?.port != s.localPort
                         {
                             unconnected[s.key] = (app, s.localPort)
@@ -512,12 +601,17 @@
                 if s.state == .closed {
                     guard recentlyClosed.insert(closedKey) else { return }
                 }
-                if flows.count > maxFlows {
-                    // Never the ones a rule acts on, or an app could lift its own block.
-                    flows = flows.filter { overrides[$0.key] != nil }
-                    maxFlows = max(50_000, flows.count * 2)
+                if overflow.contains(s.key) { return }
+                let app = identity.info(pid: s.pid, fallbackName: s.processName, creator: s.creator)
+                // A full table takes in only apps with rules of their own, so their rules still
+                // apply, up to twice the size. The rest are left out, and stay out until they close.
+                if flows.count >= Daemon.maxFlows,
+                    policy.appRules[app.identity] == nil || flows.count >= 2 * Daemon.maxFlows
+                {
+                    if overflow.count >= 4 * Daemon.maxFlows { overflow.removeAll() }
+                    overflow.insert(s.key)
+                    return
                 }
-                let app = identity.info(pid: s.pid, fallbackName: s.processName)
                 let hostname = dns.name(for: s.remote)
                 // The app may use an older DNS answer, from before the list was turned on.
                 if let h = hostname { learnListed([DNSRecord(ip: s.remote.unmapped, name: h)]) }
@@ -628,6 +722,9 @@
                 addLive(e) {
                     $0.bytesIn &+= new.bytesIn
                     $0.bytesOut &+= new.bytesOut
+                    guard e.verdict.decision == .approved else { return }
+                    $0.approvedIn &+= new.bytesIn
+                    $0.approvedOut &+= new.bytesOut
                 }
             }
             t.countedIn = max(t.countedIn, e.bytesIn)
@@ -687,7 +784,7 @@
             guard !records.isEmpty else { return }
             for r in records { dns.insert(ip: r.ip, name: r.name) }
             learnListed(records)
-            var block = [IPAddress](), allow = [IPAddress]()
+            var block = [IPAddress](), allow = [IPAddress](), answers = [IPAddress]()
             var changed = false
             let rules = config.effectiveRules
             for r in records where domainAddresses.learn(ip: r.ip, name: r.name) {
@@ -696,14 +793,23 @@
                     changed = true
                     // Rules for one app match the name at once; the rebuild adds the address.
                     if rule.isAppOnly { continue }
-                    if rule.action == .block { block.append(r.ip) } else { allow.append(r.ip) }
+                    if rule.action == .block {
+                        block.append(r.ip)
+                    } else if !rule.isFromPrompt {
+                        allow.append(r.ip)
+                    } else if !policy.blocks(CIDR(host: r.ip.unmapped))
+                        && (config.settings.allowPrivateNetworks || !SpecialRanges.reserved.contains(r.ip.unmapped))
+                    {
+                        answers.append(r.ip)
+                    }
                 }
             }
             // The app connects as soon as it gets this answer, so add the address
             // to pf right away, then rebuild the full policy.
-            if !config.panic {
-                pf.addToTable(PFCompiler.Table.allow, allow)
-                pf.addToTable(PFCompiler.Table.block, block)
+            if !config.panic && !config.paranoid {
+                addToTable(PFCompiler.Table.allow, allow)
+                addToTable(PFCompiler.Table.answers, answers)
+                addToTable(PFCompiler.Table.block, block)
             }
             for r in records { nameRecentFlows(to: r.ip, r.name) }
             if changed { rebuildPolicy(now: false) }
@@ -726,15 +832,46 @@
             }
             guard changed else { return }
             policy.setListNames(listedNames.sets, config.settings)
-            if !config.panic {
-                pf.addToTable(PFCompiler.Table.allowListNames, allow)
-                pf.addToTable(PFCompiler.Table.feedNames, block)
+            if !config.panic && !config.paranoid {
+                addToTable(PFCompiler.Table.allowListNames, allow)
+                addToTable(PFCompiler.Table.feedNames, block)
             }
             rebuildPolicy(now: false)
         }
 
+        /// pfctl calls for single DNS answers in the last second, and addresses waiting for the
+        /// next shared call.
+        private var quickAdds: (second: Int, count: Int) = (0, 0)
+        private var waitingAdds: [String: [IPAddress]] = [:]
+
+        /// Adds addresses to a pf table at once, as the app connects right after its DNS answer.
+        /// Whoever runs a listed domain can send endless answers, so past 50 calls a second
+        /// they wait a moment and go together.
+        private func addToTable(_ table: String, _ ips: [IPAddress]) {
+            guard !ips.isEmpty else { return }
+            let second = Int(ProcessInfo.processInfo.systemUptime)
+            if quickAdds.second != second { quickAdds = (second, 0) }
+            if quickAdds.count < 50 && waitingAdds.isEmpty {
+                quickAdds.count += 1
+                pf.addToTable(table, ips)
+                return
+            }
+            if waitingAdds.isEmpty {
+                Daemon.queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    guard let self = self else { return }
+                    let waiting = self.waitingAdds
+                    self.waitingAdds = [:]
+                    guard !self.config.panic && !self.config.paranoid else { return }
+                    for (t, list) in waiting { self.pf.addToTable(t, Array(Set(list).prefix(10_000))) }
+                }
+            }
+            if waitingAdds[table, default: []].count < 10_000 { waitingAdds[table, default: []] += ips }
+        }
+
         /// Names connections and prompts that were seen just before their DNS answer.
         private func nameRecentFlows(to ip: IPAddress, _ name: String) {
+            // Looked up once, not for each connection: a list can name thousands.
+            var recentByID: [UInt64: FlowEvent]?
             for u in unnamed.take(ip: ip) {
                 if var t = flows[u.key], t.event.id == u.id {
                     t.event.hostname = name
@@ -744,7 +881,12 @@
                     flows[u.key] = t
                     updateOverride(u.key, t)
                     emit(t.event)
-                } else if var e = recent.elements.last(where: { $0.id == u.id }) {
+                } else if var e = {
+                    if recentByID == nil {
+                        recentByID = Dictionary(recent.elements.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+                    }
+                    return recentByID?[u.id]
+                }() {
                     e.hostname = name
                     emit(e)
                 }
@@ -892,13 +1034,14 @@
             if listsChanged { loadLists() }
             rebuildPolicy(now: true)
             // One answer can cover other waiting prompts, such as a whole country. Monitoring only
-            // and panic mode ask nothing, so all of them go.
+            // promiscuous and paranoid mode ask nothing, so all of them go.
             resolvePrompts {
                 !asks
                     || config.settles(app: $0.app.identity, ip: $0.remote, hostname: $0.hostname, country: $0.country)
             }
             server?.broadcast(.config(config))
             server?.broadcast(.status(status()))
+            scheduleNextEnd()
         }
 
         // MARK: Feeds
@@ -1065,6 +1208,44 @@
         }
 
         /// Reads lists again in which an entry's last day is over.
+        /// Removes rules and ignored destinations whose time is up. The policy already skips
+        /// ended rules; this rebuilds pf without them and keeps the saved file small.
+        private func dropEndedAnswers(now: Date) {
+            guard
+                config.rules.contains(where: { $0.hasEnded(at: now) })
+                    || config.ignored.values.contains(where: { $0 <= now })
+            else { return }
+            do {
+                try mutateConfig { c in
+                    c.rules.removeAll { $0.hasEnded(at: now) }
+                    c.ignored = c.ignored.filter { $0.value > now }
+                }
+            } catch {
+                // They stop counting anyway: the policy leaves ended rules out.
+                os_log("could not remove ended rules: %{public}@", log: log, type: .error, "\(error)")
+                rebuildPolicy(now: true)
+            }
+        }
+
+        /// The next time a rule or ignored destination ends, and the wait set up for it.
+        private var nextEnd: Date?
+
+        /// Ends timed answers on time, not at the next housekeeping.
+        private func scheduleNextEnd() {
+            let now = Date()
+            let ends = config.rules.compactMap(\.expires) + Array(config.ignored.values)
+            guard let next = ends.filter({ $0 > now }).min(), nextEnd.map({ next < $0 || $0 <= now }) ?? true else {
+                return
+            }
+            nextEnd = next
+            Daemon.queue.asyncAfter(deadline: .now() + min(next.timeIntervalSince(now), 3600) + 0.5) { [weak self] in
+                guard let self = self else { return }
+                self.nextEnd = nil
+                self.dropEndedAnswers(now: Date())
+                self.scheduleNextEnd()
+            }
+        }
+
         private func dropExpired() {
             let today = EntryNote.day()
             let due = lists.filter { $0.value.firstExpiry.map { $0 < today } ?? false }.keys
@@ -1277,22 +1458,28 @@
         private func housekeeping() {
             let now = Date()
             let before = tempAllow.count + tempRules.count
-            tempRules.removeAll { $0.until <= now }
-            tempAllow = tempAllow.filter { $0.value > now }
-            allowOnce = allowOnce.filter { $0.value > now }
-            snoozed = snoozed.filter { $0.value > now }
+            // These last minutes to an hour. One that ends later than that is from a clock
+            // that was set back, so it ends now.
+            let latest = now.addingTimeInterval(3600 + 60)
+            tempRules.removeAll { $0.until <= now || $0.until > latest }
+            tempAllow = tempAllow.filter { $0.value > now && $0.value <= latest }
+            allowOnce = allowOnce.filter { $0.value > now && $0.value <= latest }
+            snoozed = snoozed.filter { $0.value > now && $0.value <= latest }
             unnamed.prune(now: now)
             let domainsChanged = domainAddresses.prune(now: now)
             if listedNames.prune(now: now) || domainsChanged { rebuildPolicy(now: false) }
             // Unanswered prompts expire. In fail-open mode the connection continues.
-            let expired = prompts.filter { now.timeIntervalSince($0.created) > 120 }
+            // Either way: a prompt from the future is from a clock that was set back.
+            let expired = prompts.filter { abs(now.timeIntervalSince($0.created)) > 120 }
             for p in expired {
                 snoozed[p.coalescingKey] = now.addingTimeInterval(600)
                 server?.broadcast(.promptResolved(p.id))
             }
-            prompts.removeAll { now.timeIntervalSince($0.created) > 120 }
+            prompts.removeAll { abs(now.timeIntervalSince($0.created)) > 120 }
             if tempAllow.count + tempRules.count != before { rebuildPolicy(now: false) }
             dropExpired()
+            dropEndedAnswers(now: now)
+            scheduleNextEnd()
             pf.verify()
             // Loads them again if pf was unavailable or refused them; otherwise a no-op.
             pf.applyOverrides(Array(overrides.values))

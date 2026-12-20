@@ -134,7 +134,9 @@ public struct TrafficStats: Sendable {
     /// Drops days past the retention period and returns them.
     public mutating func prune(now: Date = Date()) -> [Int] {
         let oldest = (TrafficStats.hour(now) - TrafficStats.retentionHours) / 24
-        let old = days.keys.filter { $0 < oldest }
+        // A few days at a time: a clock set a year ahead by mistake would otherwise delete
+        // everything at once.
+        let old = Array(days.keys.filter { $0 < oldest }.sorted().prefix(2))
         for d in old {
             days[d] = nil
             unsaved.remove(d)

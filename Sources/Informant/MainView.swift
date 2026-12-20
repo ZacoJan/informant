@@ -2,7 +2,7 @@
     import InformantCore
     import SwiftUI
 
-    enum ConnectionFilter { case all, blocked, listed }
+    enum ConnectionFilter { case all, approved, blocked, unasked, listed }
 
     enum MainTab: Hashable { case connections, map, statistics, rules, blocklists, settings }
 
@@ -73,7 +73,9 @@
                         "Not connected to Informant's background service. Trying again… If this stays, install Informant again.",
                         .red)
                 } else if client.config.panic {
-                    banner("Panic mode: all filtering is off.", .orange)
+                    banner("Promiscuous mode: all filtering is off.", .orange)
+                } else if client.config.paranoid {
+                    banner("Paranoid mode: all traffic is blocked, even what you allowed.", .red)
                 } else if let err = client.status?.pfError {
                     banner("Blocking unavailable: \(err)", .orange)
                 }
@@ -116,36 +118,94 @@
         @ObservedObject var prefs: Preferences
         let geo: GeoNames
         @ViewState private var filter = ""
+        @ViewState private var minutes = 0.0
+        @ViewState private var country = ""
+        @ViewState private var why = ""
+        @ViewState private var sort = Sort.time
+        @ViewState private var ascending = false
+
+        enum Sort { case time, app, destination, country, reason, status }
 
         private var rows: [FlowEvent] {
             let f = filter.lowercased()
             let show = prefs.connectionFilter
-            return client.flows.filter { e in
-                (show == .all || (show == .blocked && !e.verdict.allowed)
-                    || (show == .listed && e.verdict.threatList != nil))
+            let since = minutes > 0 ? Date().addingTimeInterval(-minutes * 60) : .distantPast
+            let found = client.flows.filter { e in
+                e.time >= since && (country.isEmpty || e.country == country)
+                    && (why.isEmpty || reason(e) == why)
+                    && (show == .all || (show == .blocked && !e.verdict.allowed)
+                        || (show == .approved && e.verdict.decision == .approved)
+                        || (show == .unasked && e.verdict.decision == .unasked)
+                        || (show == .listed && e.verdict.threatList != nil))
                     && (f.isEmpty || e.app.displayName.lowercased().contains(f) || (e.hostname ?? "").contains(f)
                         || e.remote.description.contains(f) || (e.country ?? "").lowercased() == f)
+            }
+            if sort == .time { return ascending ? found.reversed() : found }
+            // Ties keep the newest first.
+            let keyed = found.enumerated().map { ($0.offset, key($0.element)) }
+            let order = keyed.sorted { a, b in
+                let c = a.1.localizedStandardCompare(b.1)
+                return c == .orderedSame ? a.0 < b.0 : (c == .orderedAscending) == ascending
+            }
+            return order.map { found[$0.0] }
+        }
+
+        private func key(_ e: FlowEvent) -> String {
+            switch sort {
+            case .time: return ""
+            case .app: return e.app.displayName
+            case .destination: return e.hostname ?? e.remote.description
+            case .country: return e.country.map { geo.name($0) } ?? "~"
+            case .reason: return reason(e)
+            case .status: return e.state.rawValue
             }
         }
 
         var body: some View {
-            VStack(alignment: .leading) {
+            let flows = client.flows
+            let shown = rows
+            return VStack(alignment: .leading) {
                 HStack {
                     TextField("Filter by app, host, IP or country code", text: $filter)
+                    Picker("Time", selection: $minutes) {
+                        Text("Last 5 minutes").tag(5.0)
+                        Text("Last hour").tag(60.0)
+                        Text("Last 24 hours").tag(1440.0)
+                        Text("Everything kept").tag(0.0)
+                    }
+                    .labelsHidden().frame(width: 140)
+                    .help("Informant keeps the latest 5,000 connections here. The map uses the full history.")
+                    Text("\(shown.count) shown").font(.caption).foregroundColor(.secondary)
+                }
+                HStack {
                     Picker("Show", selection: $prefs.connectionFilter) {
                         Text("Everything").tag(ConnectionFilter.all)
+                        Text("Approved").tag(ConnectionFilter.approved)
                         Text("Blocked").tag(ConnectionFilter.blocked)
+                        Text("No decision").tag(ConnectionFilter.unasked)
                         Text("On a threat list").tag(ConnectionFilter.listed)
                     }
-                    .labelsHidden().frame(width: 150)
-                    Text("\(rows.count) shown").font(.caption).foregroundColor(.secondary)
+                    .frame(width: 210)
+                    Picker("Country", selection: $country) {
+                        Text("All").tag("")
+                        ForEach(Set(flows.compactMap(\.country)).sorted { geo.name($0) < geo.name($1) }, id: \.self) {
+                            Text(geo.name($0)).tag($0)
+                        }
+                    }
+                    .frame(width: 230)
+                    Picker("Why", selection: $why) {
+                        Text("All").tag("")
+                        ForEach(Set(flows.map(reason)).sorted(), id: \.self) { Text($0).tag($0) }
+                    }
+                    .frame(width: 260)
+                    Spacer()
                 }
                 // The titles are part of the list, so they line up with it, and
                 // stay on top while it scrolls.
                 ScrollView {
                     LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
                         Section(header: titles) {
-                            ForEach(rows.prefix(1000)) { e in
+                            ForEach(shown.prefix(1000)) { e in
                                 row(e)
                                 Divider()
                             }
@@ -158,8 +218,9 @@
         private var titles: some View {
             VStack(spacing: 0) {
                 columns(
-                    dot: Color.clear, app: Text("App"), destination: Text("Destination"), country: Text("Country"),
-                    flag: EmptyView(), reason: Text("Why"), state: Text("Status")
+                    dot: title("", .time), app: title("App", .app), destination: title("Destination", .destination),
+                    country: title("Country", .country), flag: EmptyView(), reason: title("Why", .reason),
+                    state: title("Status", .status)
                 )
                 .font(.headline).padding(.vertical, 6)
                 Divider()
@@ -167,10 +228,30 @@
             .background(Color(NSColor.windowBackgroundColor))
         }
 
+        /// A column title. Click to sort by it, and again to reverse.
+        private func title(_ name: String, _ s: Sort) -> some View {
+            Button(action: {
+                if sort == s {
+                    ascending.toggle()
+                } else {
+                    sort = s
+                    ascending = s != .time
+                }
+            }) {
+                HStack(spacing: 3) {
+                    if name.isEmpty { Image(systemName: "clock") } else { Text(name).lineLimit(1) }
+                    if sort == s && s != .time { Image(systemName: ascending ? "chevron.up" : "chevron.down") }
+                }
+            }
+            .buttonStyle(PlainButtonStyle())
+            .help(s == .time ? "Sort by time, newest first" : "Sort by \(name.lowercased())")
+        }
+
         private func row(_ e: FlowEvent) -> some View {
-            columns(
-                dot: Circle().fill(e.verdict.allowed ? Color.green : Color.red)
-                    .help(e.verdict.allowed ? "Allowed" : "Blocked"),
+            let d = e.verdict.decision
+            return columns(
+                dot: Circle().fill(prefs.mapColors.color(d).color)
+                    .help(d == .approved ? "Approved" : d == .blocked ? "Blocked" : "No decision"),
                 app: Text(e.app.displayName),
                 destination: VStack(alignment: .leading, spacing: 1) {
                     Text(e.hostname ?? e.remote.description).lineLimit(1).truncationMode(.middle)
@@ -194,11 +275,11 @@
         }
 
         /// One layout for the titles and every row.
-        private func columns<D: View, V: View, F: View>(
-            dot: D, app: Text, destination: V, country: Text, flag: F, reason: Text, state: Text
+        private func columns<D: View, A: View, V: View, C: View, F: View, R: View, S: View>(
+            dot: D, app: A, destination: V, country: C, flag: F, reason: R, state: S
         ) -> some View {
             HStack(spacing: 8) {
-                dot.frame(width: 8, height: 8)
+                dot.frame(width: 12, height: 8)
                 app.lineLimit(1).frame(width: 150, alignment: .leading)
                 destination.frame(maxWidth: .infinity, alignment: .leading)
                 country.lineLimit(1).frame(width: 120, alignment: .leading)
@@ -341,6 +422,42 @@
                         }
                         Text(strictness(s)).font(.caption).foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    group("Popups start with") {
+                        row("Applies to") {
+                            Picker("Applies to", selection: $prefs.promptDefaults.scope) {
+                                ForEach(PromptDefaults.scopes, id: \.self) { Text($0.defaultTitle).tag($0) }
+                            }
+                        }
+                        row("Blocks apply to") {
+                            Picker("Blocks apply to", selection: $prefs.promptDefaults.onlyThisApp) {
+                                Text("Every app").tag(false)
+                                Text("Only the app that asked").tag(true)
+                            }
+                        }
+                        row("For") {
+                            HStack {
+                                Picker("For", selection: $prefs.promptDefaults.time) {
+                                    ForEach(AnswerTime.allCases, id: \.self) { Text($0.title).tag($0) }
+                                }
+                                if prefs.promptDefaults.time == .custom {
+                                    Stepper(value: $prefs.promptDefaults.customCount, in: 1...999) {
+                                        Text(verbatim: "\(prefs.promptDefaults.customCount)")
+                                    }
+                                    .fixedSize()
+                                    Picker("Unit", selection: $prefs.promptDefaults.customUnit) {
+                                        ForEach(AnswerTime.Unit.allCases, id: \.self) { Text($0.title).tag($0) }
+                                    }
+                                    .fixedSize()
+                                }
+                            }
+                        }
+                        Text(
+                            "Each popup still shows these and can change them before you answer. If a connection does not offer the choice, such as a website for an address without a name, the nearest one is used. Whether an allow covers every app is set under Mode."
+                        )
+                        .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Button("Reset") { prefs.promptDefaults = PromptDefaults() }
+                            .disabled(prefs.promptDefaults == PromptDefaults())
                     }
                     group("Never block") {
                         Text(

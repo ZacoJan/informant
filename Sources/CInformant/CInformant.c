@@ -133,6 +133,29 @@ int inf_proc_path(int32_t pid, char *buf, uint32_t len) {
     return proc_pidpath(pid, buf, len);
 }
 
+// The public macOS headers leave this flavor out. The number and layout come
+// from Apple's open source xnu (bsd/sys/proc_info.h) and are 56 bytes on every
+// macOS since 10.9.
+#define INF_PIDUNIQIDENTIFIERINFO 17
+struct inf_uniqidentifierinfo {
+    uint8_t p_uuid[16];  // UUID of the main executable
+    uint64_t p_uniqueid; // never reused, unlike the pid
+    uint64_t p_puniqueid;
+    int32_t p_idversion;
+    int32_t p_orig_ppidversion;
+    uint64_t p_reserve2;
+    uint64_t p_reserve3;
+};
+_Static_assert(sizeof(struct inf_uniqidentifierinfo) == 56, "proc_uniqidentifierinfo is 56 bytes");
+
+int inf_proc_unique(int32_t pid, uint64_t *upid, uint8_t uuid[16]) {
+    struct inf_uniqidentifierinfo info;
+    if (proc_pidinfo(pid, INF_PIDUNIQIDENTIFIERINFO, 0, &info, (int)sizeof(info)) != (int)sizeof(info)) return 0;
+    *upid = info.p_uniqueid;
+    memcpy(uuid, info.p_uuid, 16);
+    return 1;
+}
+
 uint64_t inf_proc_start_usec(int32_t pid) {
     struct proc_bsdinfo info;
     if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, PROC_PIDTBSDINFO_SIZE) != PROC_PIDTBSDINFO_SIZE) return 0;
@@ -336,9 +359,10 @@ typedef void (*fn_src_t)(NStatSourceRef);
 typedef void (*fn_query_all_t)(NStatManagerRef, void (^)(void));
 
 static NStatManagerRef g_mgr;
+static fn_query_all_t g_query_counts;
 static fn_query_all_t g_query_all;
 static CFStringRef k_pid, k_local, k_remote, k_provider, k_tcpstate, k_rx, k_tx, k_iface, k_prov_tcp, k_prov_udp,
-    k_procname;
+    k_procname, k_upid, k_uuid;
 
 static CFStringRef key(void *lib, const char *name) {
     CFStringRef *p = dlsym(lib, name);
@@ -415,6 +439,14 @@ static int describe(CFDictionaryRef d, NStatSourceRef src, inf_socket_t *s) {
     CFStringRef name = k_procname ? CFDictionaryGetValue(d, k_procname) : NULL;
     if (name && CFGetTypeID(name) == CFStringGetTypeID())
         CFStringGetCString(name, s->procname, sizeof(s->procname), kCFStringEncodingUTF8);
+    s->upid = num(d, k_upid);
+    CFTypeRef uuid = k_uuid ? CFDictionaryGetValue(d, k_uuid) : NULL;
+    if (uuid && CFGetTypeID(uuid) == CFDataGetTypeID() && CFDataGetLength(uuid) == 16) {
+        CFDataGetBytes(uuid, CFRangeMake(0, 16), s->uuid);
+    } else if (uuid && CFGetTypeID(uuid) == CFUUIDGetTypeID()) {
+        CFUUIDBytes b = CFUUIDGetUUIDBytes(uuid);
+        memcpy(s->uuid, &b, 16);
+    }
     return 1;
 }
 
@@ -428,6 +460,7 @@ int inf_nstat_start(void *ctx, inf_nstat_callback cb) {
     fn_removed_block_t set_removed = (fn_removed_block_t)dlsym(lib, "NStatSourceSetRemovedBlock");
     fn_src_t query_desc = (fn_src_t)dlsym(lib, "NStatSourceQueryDescription");
     g_query_all = (fn_query_all_t)dlsym(lib, "NStatManagerQueryAllSourcesDescriptions");
+    g_query_counts = (fn_query_all_t)dlsym(lib, "NStatManagerQueryAllSources"); // may be missing
     k_pid = key(lib, "kNStatSrcKeyPID");
     k_local = key(lib, "kNStatSrcKeyLocal");
     k_remote = key(lib, "kNStatSrcKeyRemote");
@@ -439,6 +472,8 @@ int inf_nstat_start(void *ctx, inf_nstat_callback cb) {
     k_prov_tcp = key(lib, "kNStatProviderTCP");
     k_prov_udp = key(lib, "kNStatProviderUDP");
     k_procname = key(lib, "kNStatSrcKeyProcessName");
+    k_upid = key(lib, "kNStatSrcKeyUPID");
+    k_uuid = key(lib, "kNStatSrcKeyUUID");
     if (!create || !add_tcp || !add_udp || !set_desc || !set_removed || !query_desc || !g_query_all || !k_pid ||
         !k_remote || !k_provider || !k_prov_tcp || !k_prov_udp)
         return -1;
@@ -485,6 +520,11 @@ int inf_nstat_start(void *ctx, inf_nstat_callback cb) {
 }
 
 void inf_nstat_refresh(void) {
+    // A description holds the byte counts that macOS sent last. Without asking
+    // for them, they can stay at zero until the connection closes.
+    if (g_mgr && g_query_counts)
+        g_query_counts(g_mgr, ^{
+                       });
     if (g_mgr && g_query_all)
         g_query_all(g_mgr, ^{
                     });
@@ -492,7 +532,7 @@ void inf_nstat_refresh(void) {
 
 #pragma clang diagnostic pop
 
-#else // !__APPLE__: stubs so the package (and its tests) build on Linux CI.
+#else // !__APPLE__: stubs so the package builds on Linux.
 
 int inf_list_sockets(inf_socket_t *out, int max) {
     (void)out;
@@ -507,6 +547,12 @@ int inf_proc_path(int32_t pid, char *buf, uint32_t len) {
 }
 uint64_t inf_proc_start_usec(int32_t pid) {
     (void)pid;
+    return 0;
+}
+int inf_proc_unique(int32_t pid, uint64_t *upid, uint8_t uuid[16]) {
+    (void)pid;
+    (void)upid;
+    (void)uuid;
     return 0;
 }
 int inf_bpf_open_dns(const char *ifname, int *l, int *b) {

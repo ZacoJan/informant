@@ -203,6 +203,8 @@ public struct UnnamedFlows {
     }
 
     private var entries: [IPAddress: [Entry]] = [:]
+    /// The oldest entry's time: pruning before it is too old frees nothing.
+    private var oldest: Date?
     public let window: TimeInterval
 
     public init(window: TimeInterval = 5) { self.window = window }
@@ -210,9 +212,11 @@ public struct UnnamedFlows {
     public var isEmpty: Bool { entries.isEmpty }
 
     public mutating func add(ip: IPAddress, key: String, id: UInt64, now: Date = Date()) {
-        if entries.count >= 1000 { prune(now: now) }
-        guard entries.count < 1000, entries[ip, default: []].count < 100 else { return }
+        // Full, a flood would make every add rebuild the table for nothing.
+        if entries.count >= 1000, let o = oldest, now.timeIntervalSince(o) > window { prune(now: now) }
+        guard entries.count < 1000 || entries[ip] != nil, entries[ip, default: []].count < 100 else { return }
         entries[ip, default: []].append(Entry(key: key, id: id, time: now))
+        if oldest == nil { oldest = now }
     }
 
     /// Removes and returns the recent connections to `ip`.
@@ -225,6 +229,7 @@ public struct UnnamedFlows {
             let kept = list.filter { now.timeIntervalSince($0.time) <= window }
             return kept.isEmpty ? nil : kept
         }
+        oldest = entries.values.lazy.flatMap { $0 }.map(\.time).min()
     }
 }
 

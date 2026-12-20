@@ -99,11 +99,152 @@ extension PromptRequest {
                     scope: .country, title: "All of \(countryName ?? code)",
                     detail: "Every address in this country. Blocking only.", blockOnly: true))
         }
+        // A rule for one app only makes sense for a program that could be identified.
+        guard app.isIdentified else { return out }
         out.append(
             PromptChoice(
                 scope: .everything, title: "Everything \(app.displayName) connects to",
                 detail: "Only affects \(app.displayName). Rules for specific destinations still apply.",
                 blockOnly: false))
         return out
+    }
+}
+
+/// How long an answer to a prompt lasts.
+public enum AnswerTime: String, Codable, Hashable, CaseIterable, Sendable {
+    case once, hour, day, week, custom, always
+
+    public var title: String {
+        switch self {
+        case .once: return "Once"
+        case .hour: return "1 hour"
+        case .day: return "1 day"
+        case .week: return "1 week"
+        case .custom: return "Custom"
+        case .always: return "Always"
+        }
+    }
+
+    public var seconds: TimeInterval? {
+        switch self {
+        case .hour: return 3600
+        case .day: return 86400
+        case .week: return 7 * 86400
+        default: return nil
+        }
+    }
+
+    /// The unit of a custom time.
+    public enum Unit: String, Codable, Hashable, CaseIterable, Sendable {
+        case minutes, hours, days, weeks
+
+        public var title: String {
+            switch self {
+            case .minutes: return "minutes"
+            case .hours: return "hours"
+            case .days: return "days"
+            case .weeks: return "weeks"
+            }
+        }
+
+        public var seconds: TimeInterval {
+            switch self {
+            case .minutes: return 60
+            case .hours: return 3600
+            case .days: return 86400
+            case .weeks: return 7 * 86400
+            }
+        }
+    }
+
+    /// The end time for a timed answer, between a minute and a year from now.
+    public func until(custom count: Int, _ unit: Unit, from now: Date = Date()) -> Date? {
+        guard let s = self == .custom ? Double(max(1, count)) * unit.seconds : seconds else { return nil }
+        return now.addingTimeInterval(min(max(s, PromptDecision.shortest), PromptDecision.longest))
+    }
+}
+
+/// What a prompt starts with, chosen in Settings. The prompt shows every choice and they can
+/// still be changed before answering.
+public struct PromptDefaults: Codable, Equatable, Sendable {
+    /// What an answer applies to. Never a country: a country cannot be allowed, and only
+    /// blocked for good, so the buttons would not match the choice.
+    public var scope: PromptScope = .host
+    /// Whether a block covers only the app that asked.
+    public var onlyThisApp = false
+    public var time: AnswerTime = .always
+    public var customCount = 2
+    public var customUnit: AnswerTime.Unit = .hours
+
+    public static let scopes: [PromptScope] = [.host, .domain, .ip, .nearby, .wide, .everything]
+
+    public init() {}
+
+    /// Anything missing or unknown keeps its default, so settings from an older or newer
+    /// version still load.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func read<T: Decodable>(_ key: CodingKeys) -> T? { (try? c.decodeIfPresent(T.self, forKey: key)) ?? nil }
+        if let s: PromptScope = read(.scope), PromptDefaults.scopes.contains(s) { scope = s }
+        if let v: Bool = read(.onlyThisApp) { onlyThisApp = v }
+        if let v: AnswerTime = read(.time) { time = v }
+        if let v: Int = read(.customCount) { customCount = min(max(v, 1), 999) }
+        if let v: AnswerTime.Unit = read(.customUnit) { customUnit = v }
+    }
+
+    /// The default scope if this prompt offers it, or the nearest one it does: a website
+    /// without its own domain falls back to the website, and one without a name to its address.
+    public func scope(in choices: [PromptChoice]) -> PromptScope {
+        let offered = Set(choices.map(\.scope)).subtracting([.country])
+        let fallbacks: [PromptScope]
+        switch scope {
+        case .domain: fallbacks = [.domain, .host, .ip]
+        case .everything: fallbacks = [.everything, .host, .ip]
+        default: fallbacks = [scope, .ip]
+        }
+        return fallbacks.first(where: offered.contains) ?? choices.first?.scope ?? .ip
+    }
+}
+
+extension PromptScope {
+    /// The name of a scope in Settings, where there is no connection to describe.
+    public var defaultTitle: String {
+        switch self {
+        case .host: return "The website (or the address, if it has no name)"
+        case .domain: return "The whole domain, such as all of example.com"
+        case .ip: return "Only that address"
+        case .nearby: return "Nearby addresses (256 IPv4, or an IPv6 /64)"
+        case .wide: return "Wider network (65,536 IPv4, or an IPv6 /48)"
+        case .country: return "The whole country"
+        case .everything: return "Everything the app connects to"
+        }
+    }
+}
+
+/// The three buttons of a prompt.
+public enum PromptAnswer: Hashable, Sendable {
+    case ignore, allow, block
+}
+
+extension PromptRequest {
+    /// The decision a button sends, or nil if it cannot be used with these choices: allowing a
+    /// whole country, or blocking a country for a while.
+    public func decision(
+        _ answer: PromptAnswer, for time: AnswerTime, scope: PromptScope, onlyThisApp: Bool, until: Date?
+    ) -> PromptDecision? {
+        let appOnly = scope == .everything || (onlyThisApp && scope != .country)
+        switch (answer, time) {
+        // Ignoring for good would quietly decide, so with Always it ignores once.
+        case (.ignore, .once), (.ignore, .always): return .ignoreOnce
+        case (.ignore, _): return until.map { .ignoreUntil($0) }
+        case (.allow, .once): return .allowOnce
+        case (.allow, _) where scope == .country: return nil
+        case (.allow, .always): return .allowAlways(scope)
+        case (.allow, _): return until.map { .allowUntil(scope, $0) }
+        case (.block, .once): return .blockOnce
+        case (.block, .always): return appOnly ? .blockForApp(scope) : .block(scope)
+        case (.block, _) where scope == .country: return nil
+        case (.block, _): return until.map { .blockUntil(scope, appOnly: appOnly, $0) }
+        }
     }
 }

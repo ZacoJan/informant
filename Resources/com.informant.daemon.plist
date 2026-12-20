@@ -20,6 +20,6 @@
     <key>ProcessType</key>
     <string>Adaptive</string>
     <key>StandardErrorPath</key>
-    <string>/Library/Logs/informantd.log</string>
+    <string>/Library/Logs/Informant/informantd.log</string>
 </dict>
 </plist>

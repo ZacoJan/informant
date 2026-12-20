@@ -19,7 +19,10 @@
         @Published var mapColors = MapColors() {
             didSet { if let d = try? JSONEncoder().encode(mapColors) { store?.set(d, forKey: "mapColors") } }
         }
-        @Published var liveTraffic = true { didSet { store?.set(liveTraffic, forKey: "liveTraffic") } }
+        /// What a popup starts with.
+        @Published var promptDefaults = PromptDefaults() {
+            didSet { if let d = try? JSONEncoder().encode(promptDefaults) { store?.set(d, forKey: "promptDefaults") } }
+        }
         /// The country this Mac is in. Nil means it is worked out from the time zone.
         @Published var homeCountry: String? { didSet { store?.set(homeCountry, forKey: "homeCountry") } }
 
@@ -62,10 +65,12 @@
             if let t = s.string(forKey: "theme").flatMap({ AppTheme(rawValue: $0) }) { theme = t }
             if let d = s.data(forKey: "mapColors"), let c = try? IPC.decodeUntrusted(MapColors.self, from: d) {
                 mapColors = c
-                if !s.bool(forKey: "newMapColors") { mapColors.updateOldDefaults() }
             }
-            s.set(true, forKey: "newMapColors")
-            if s.object(forKey: "liveTraffic") != nil { liveTraffic = s.bool(forKey: "liveTraffic") }
+            if let d = s.data(forKey: "promptDefaults"),
+                let p = try? IPC.decodeUntrusted(PromptDefaults.self, from: d)
+            {
+                promptDefaults = p
+            }
             homeCountry = s.string(forKey: "homeCountry")
             popoverConnections = s.bool(forKey: "popoverConnections")
             if s.object(forKey: "threatAlerts") != nil { threatAlerts = s.bool(forKey: "threatAlerts") }

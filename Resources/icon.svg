@@ -8,10 +8,10 @@
     </linearGradient>
   </defs>
   <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#back)"/>
-  <!-- The same three shapes and tilt as HatIcon.swift. -->
-  <g transform="translate(526 508) scale(0.73) rotate(10) translate(-514 -524)">
-    <path fill="url(#felt)" d="M270 600 C274 500 288 388 326 316 C344 280 384 268 428 280 C478 294 520 296 566 272 C620 244 690 244 722 292 C762 356 776 470 786 586 C640 634 420 644 270 600 Z"/>
-    <path fill="#2f8cff" stroke="none" d="M270 600 C420 644 640 634 786 586 L792 634 C640 684 420 694 266 648 Z"/>
-    <path fill="url(#felt)" d="M266 648 C420 694 640 684 792 634 C868 634 938 654 990 694 C1012 714 996 732 966 730 C850 722 720 790 520 792 C326 794 150 742 42 634 C22 608 40 592 68 602 C132 626 200 640 266 648 Z"/>
+  <!-- The same three shapes as HatIcon.swift, made smaller to fit. -->
+  <g transform="translate(512 512) scale(0.78) translate(-512 -517)">
+    <path fill="url(#felt)" d="M512 240 L677 296 L739 542 L512 621 L285 542 L347 296 Z"/>
+    <path fill="#2f8cff" d="M285 542 L512 621 L739 542 L775 576 L512 666 L249 576 Z"/>
+    <path fill="url(#felt)" d="M221 576 L249 576 L512 666 L775 576 L803 576 L954 612 L658 764 L557 794 L467 794 L366 764 L70 612 Z"/>
   </g>
 </svg>

@@ -21,6 +21,8 @@ typedef struct {
     char ifname[16];
     uint64_t source_id; // NetworkStatistics source id (0 for libproc)
     char procname[64];  // process name, for when the process has already exited
+    uint64_t upid;      // unique id of the process that made the socket (0 if unknown)
+    uint8_t uuid[16];   // its program's UUID when it made the socket (zero if unknown)
 } inf_socket_t;
 
 /// Lists connected sockets of all processes (needs root).
@@ -32,6 +34,10 @@ int inf_proc_path(int32_t pid, char *buf, uint32_t len);
 
 /// Process start time in microseconds since 1970, or 0 on failure.
 uint64_t inf_proc_start_usec(int32_t pid);
+
+/// The unique id of the process with this pid now, never reused, and its program's UUID,
+/// which changes when it runs another program. Returns 0 on failure.
+int inf_proc_unique(int32_t pid, uint64_t *upid, uint8_t uuid[16]);
 
 /// Opens a BPF device on `ifname` that passes only DNS (UDP port 53) packets.
 /// Returns the fd, or -1. Also returns the link-header length and read buffer size.

@@ -29,6 +29,7 @@ rm -f /Library/PrivilegedHelperTools/informantd /Library/PrivilegedHelperTools/i
       /Library/PrivilegedHelperTools/informant-feeds
 rm -rf /Applications/Informant.app "$SUPPORT"
 rm -f /Library/Logs/informantd.log
+rm -rf /Library/Logs/Informant
 security authorizationdb remove com.informant.daemon.modify >/dev/null 2>&1
 
 if [ "${1:-}" = "--purge" ]; then

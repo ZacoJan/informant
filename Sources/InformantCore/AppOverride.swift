@@ -124,10 +124,13 @@ extension PolicySnapshot {
     /// an app reach what only it may reach. Port 5353 is shared between apps
     /// (mDNS), and system services use ports below 1024, so those are left out.
     public func unconnectedOverride(app: String, localPort: UInt16) -> AppOverride? {
-        guard !panic, localPort >= 1024, localPort != 5353, let rules = appRules[app] else { return nil }
+        guard !panic, !paranoid, localPort >= 1024, localPort != 5353, let rules = appRules[app] else { return nil }
         let blocked = rules.contains { $0.rule.action == .block && $0.rule.target == .any }
         guard blocked || enforcement == .failClosed else { return nil }
-        let allowed = rules.filter { $0.rule.action == .allow }.reduce(CIDRSet()) { $0.union($1.set) }
+        // A prompt answer leaves out what a rule or list blocks for every app.
+        let allowed = rules.filter { $0.rule.action == .allow }.reduce(CIDRSet()) { all, r in
+            all.union(r.rule.isFromPrompt ? CIDRSet(r.set.cidrs.filter { !blocks($0) }) : r.set)
+        }
         guard blocked || !allowed.isEmpty else { return nil }
         return AppOverride(
             allowed: !blocked, proto: .udp, localPort: localPort, remote: nil, remotePort: 0,

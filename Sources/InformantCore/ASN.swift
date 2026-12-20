@@ -138,10 +138,30 @@ public enum ASNRanges {
         var out = ""
         for (n, net) in networks.sorted(by: { $0.key < $1.key }) {
             out += "AS\(n) \(net.name)\n"
-            for c in CIDRSet(net.cidrs.filter(FeedParser.isUsable)).cidrs where left > 0 {
-                out += "\(c)\n"
-                left -= 1
+            // Merging can join neighbours into a range too broad to read back, so split those.
+            for merged in CIDRSet(net.cidrs.filter(FeedParser.isUsable)).cidrs {
+                for c in ASNRanges.split(merged) where left > 0 {
+                    out += "\(c)\n"
+                    left -= 1
+                }
             }
+        }
+        return out
+    }
+
+    /// The range as pieces no broader than a list may hold (/8 for IPv4, /16 for IPv6).
+    static func split(_ c: CIDR) -> [CIDR] {
+        let widest = c.family == .v4 ? 8 : 16
+        guard c.prefix < widest else { return [c] }
+        let count = 1 << (widest - c.prefix)
+        let step = U128.one << (c.family.bitWidth - widest)
+        var out = [CIDR]()
+        var value = c.network.value
+        for _ in 0..<count {
+            if let piece = CIDR(address: IPAddress(family: c.family, value: value), prefix: widest) {
+                out.append(piece)
+            }
+            value = value &+ step
         }
         return out
     }

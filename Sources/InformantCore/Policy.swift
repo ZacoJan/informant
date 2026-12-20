@@ -6,8 +6,13 @@ import Foundation
 public struct PolicySnapshot: Sendable {
     public var enforcement: Enforcement = .failOpen
     public var panic = false
+    public var paranoid = false
     public var essentials = CIDRSet()
     public var allowRules: [(id: UUID, set: CIDRSet)] = []
+    /// Allows from prompt answers. Checked after every block, so they never open one.
+    public var answerRules: [(id: UUID, set: CIDRSet)] = []
+    /// Whether prompt answers may open reserved and local addresses (private networks allowed).
+    public var answersReachLocal = false
     public var temporaryAllow = CIDRSet()
     public var blockRules: [(id: UUID, set: CIDRSet)] = []
     /// The user's allow lists. They win over countries, networks and threat
@@ -54,10 +59,18 @@ public struct PolicySnapshot: Sendable {
         app: String, hostname: String?, ip: IPAddress, port: UInt16, proto: TransportProtocol, interface: String?
     ) -> Verdict {
         let general = evaluate(ip: ip, port: port, proto: proto, interface: interface)
-        guard let rules = appRules[app], !panic, !ip.isLoopback else { return general }
+        guard let rules = appRules[app], !panic, !paranoid, !ip.isLoopback else { return general }
+        // A prompt answer must not open what a rule or list blocks for every app.
+        let blocked = !general.allowed && general.reason != .defaultBlock
+        let local = !answersReachLocal && SpecialRanges.reserved.contains(ip)
+        func answerMayOpen(_ r: Rule) -> Bool {
+            guard r.action == .allow, r.isFromPrompt else { return true }
+            if case .domain = r.target { return !blocked && !local }
+            return r.target == .any || !blocked
+        }
         func first(_ action: RuleAction, any: Bool) -> Verdict? {
             rules.first {
-                $0.rule.action == action && ($0.rule.target == .any) == any
+                $0.rule.action == action && ($0.rule.target == .any) == any && answerMayOpen($0.rule)
                     && (any || $0.set.contains(ip) || $0.rule.matches(ip: ip, hostname: hostname))
             }.map { Verdict(allowed: action == .allow, reason: .appRule($0.rule.id)) }
         }
@@ -80,11 +93,18 @@ public struct PolicySnapshot: Sendable {
         let ip = rawIP.unmapped
         if panic { return Verdict(allowed: true, reason: .panic) }
         if ip.isLoopback { return Verdict(allowed: true, reason: .loopback) }
+        if paranoid {
+            // Only DHCP, so the Mac keeps its address and is back online as soon as this ends.
+            let dhcp =
+                proto == .udp
+                && ((ip.family == .v4 && port == 67 && ip == IPAddress("255.255.255.255"))
+                    || (ip.family == .v6 && port == 547 && ip == IPAddress("ff02::1:2")))
+            return Verdict(allowed: dhcp, reason: dhcp ? .essential : .paranoid)
+        }
         if essentials.contains(ip) || PolicySnapshot.isEssentialPort(port, proto: proto, family: ip.family) {
             return Verdict(allowed: true, reason: .essential)
         }
         for r in allowRules where r.set.contains(ip) { return Verdict(allowed: true, reason: .allowRule(r.id)) }
-        if temporaryAllow.contains(ip) { return Verdict(allowed: true, reason: .temporaryAllow) }
         for r in blockRules where r.set.contains(ip) { return Verdict(allowed: false, reason: .blockRule(r.id)) }
         for l in allowLists where l.set.contains(ip) { return Verdict(allowed: true, reason: .allowList(l.id)) }
         for l in allowListNames where l.set.contains(ip) { return Verdict(allowed: true, reason: .allowList(l.id)) }
@@ -92,6 +112,8 @@ public struct PolicySnapshot: Sendable {
         for n in networks where n.set.contains(ip) { return Verdict(allowed: false, reason: .network(n.asn)) }
         for f in feeds where f.set.contains(ip) { return Verdict(allowed: false, reason: .feed(f.id)) }
         for f in feedNames where f.set.contains(ip) { return Verdict(allowed: false, reason: .feed(f.id)) }
+        for r in answerRules where r.set.contains(ip) { return Verdict(allowed: true, reason: .allowRule(r.id)) }
+        if temporaryAllow.contains(ip) { return Verdict(allowed: true, reason: .temporaryAllow) }
         switch enforcement {
         case .failOpen:
             return Verdict(allowed: true, reason: .defaultAllow)
@@ -149,7 +171,8 @@ public struct PolicySnapshot: Sendable {
     public func ruleTables() -> [String: [CIDR]] {
         [
             PFCompiler.Table.essential: essentials.cidrs,
-            PFCompiler.Table.allow: PolicySnapshot.merged(allowRules.map(\.set) + [temporaryAllow]),
+            PFCompiler.Table.allow: PolicySnapshot.merged(allowRules.map(\.set)),
+            PFCompiler.Table.answers: PolicySnapshot.merged(answerRules.map(\.set) + [temporaryAllow]),
             PFCompiler.Table.block: PolicySnapshot.merged(blockRules.map(\.set)),
             PFCompiler.Table.allowListNames: PolicySnapshot.merged(allowListNames.map(\.set)),
             PFCompiler.Table.feedNames: PolicySnapshot.merged(feedNames.map(\.set)),
@@ -228,6 +251,7 @@ public struct PolicyInputs {
         var p = PolicySnapshot()
         p.enforcement = s.enforcement
         p.panic = config.panic
+        p.paranoid = config.paranoid && !config.panic
         var essential = SpecialRanges.alwaysAllowed + dynamicEssentials
         if s.allowPrivateNetworks { essential += SpecialRanges.privateNetworks }
         p.essentials = CIDRSet(essential)
@@ -244,13 +268,25 @@ public struct PolicyInputs {
             }
         }
         for r in config.effectiveRules {
-            let cs = set(for: r.target)
+            var cs = set(for: r.target)
+            // DNS can point a name anywhere. An answer's website does not open reserved or
+            // local addresses: that is how rebinding attacks reach the local network.
+            if r.isFromPrompt, r.action == .allow, case .domain = r.target, !s.allowPrivateNetworks {
+                cs = CIDRSet(cs.cidrs.filter { !SpecialRanges.reserved.overlaps($0) })
+            }
             if let app = r.appIdentity, r.isAppOnly || r.target == .any {
+                // Any program can get an identity like that.
+                guard AppInfo.isIdentified(app) else { continue }
                 p.appRules[app, default: []].append(PolicySnapshot.AppRule(rule: r, set: cs))
                 continue
             }
-            if r.action == .allow { p.allowRules.append((r.id, cs)) } else { p.blockRules.append((r.id, cs)) }
+            switch r.action {
+            case .allow where r.isFromPrompt: p.answerRules.append((r.id, cs))
+            case .allow: p.allowRules.append((r.id, cs))
+            case .block: p.blockRules.append((r.id, cs))
+            }
         }
+        p.answersReachLocal = s.allowPrivateNetworks
         p.temporaryAllow = CIDRSet(temporaryAllow.map { CIDR(host: $0.unmapped) })
         p.countries = s.blockedCountries.compactMap { code in countrySets[code].map { (code, $0) } }
         p.networks = s.blockedASNs.compactMap { n in networkSets[n].map { (n, $0) } }
@@ -280,8 +316,10 @@ public enum PFCompiler {
         public static let feeds = "inf_feeds"
         public static let allowListNames = "inf_allownames"
         public static let feedNames = "inf_feednames"
+        /// Allows from prompt answers, passed only after every block.
+        public static let answers = "inf_answers"
         public static let all = [
-            essential, allow, block, allowLists, allowListNames, country, networks, feeds, feedNames,
+            essential, allow, block, allowLists, allowListNames, country, networks, feeds, feedNames, answers,
         ]
         /// The ones that can be very long.
         public static let long = [allowLists, country, networks, feeds]
@@ -310,7 +348,22 @@ public enum PFCompiler {
             }
         }
         if p.panic {
-            out.append("# panic mode: nothing is filtered")
+            out.append("# promiscuous mode: nothing is filtered")
+            return out.joined(separator: "\n") + "\n"
+        }
+        if p.paranoid {
+            // Everything stops, both ways, apart from this Mac itself and getting an address.
+            out += [
+                "pass quick on lo0 all no state",
+                "pass quick inet6 proto icmp6 all no state",
+                // Only to the whole local network, so these ports cannot carry data off it. A
+                // lease is renewed by broadcast instead.
+                "pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67 no state",
+                "pass in quick inet proto udp from any port 67 to any port 68 no state",
+                "pass out quick inet6 proto udp from fe80::/10 port 546 to ff02::1:2 port 547 no state",
+                "pass in quick inet6 proto udp from fe80::/10 port 547 to any port 546 no state",
+                blockEverything,
+            ]
             return out.joined(separator: "\n") + "\n"
         }
         // No rule keeps state, so blocking an address also cuts live connections.
@@ -339,6 +392,8 @@ public enum PFCompiler {
             "block drop in quick from <\(Table.networks)>",
             "block drop in quick from <\(Table.feeds)>",
             "block drop in quick from <\(Table.feedNames)>",
+            "pass out quick to <\(Table.answers)> no state",
+            "pass in quick from <\(Table.answers)> no state",
         ]
         if p.enforcement == .failClosed {
             let byProto = Dictionary(grouping: p.vpnPorts, by: \.proto)
@@ -357,9 +412,12 @@ public enum PFCompiler {
     }
 
     private static let blockAll = "block drop out quick all"
+    private static let blockEverything = "block drop quick all"
 
-    /// Whether these rules are for fail-closed.
-    public static func blocksByDefault(_ rules: String) -> Bool { rules.contains("\n" + blockAll + "\n") }
+    /// Whether these rules are for fail-closed or paranoid mode.
+    public static func blocksByDefault(_ rules: String) -> Bool {
+        rules.contains("\n" + blockAll + "\n") || rules.contains("\n" + blockEverything + "\n")
+    }
 
     /// One address or prefix per line, as pfctl reads it.
     public static func tableFile(_ cidrs: [CIDR]) -> String {

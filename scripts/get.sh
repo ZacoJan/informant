@@ -24,7 +24,8 @@ main() {
     case "$version$sha256" in *@*) die "this is the unreleased template; use the install.sh attached to a release." ;; esac
     [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || die "bad checksum in installer"
     case "$base" in
-        https://*|http://127.0.0.1:*) ;;
+        https://*) ;;
+        http://127.0.0.1:*) [[ "$base" =~ ^http://127\.0\.0\.1:[0-9]+(/[^@]*)?$ ]] || die "refusing to download over an insecure URL: $base" ;;
         *) die "refusing to download over an insecure URL: $base" ;;
     esac
 

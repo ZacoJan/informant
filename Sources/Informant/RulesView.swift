@@ -78,7 +78,7 @@
                     Spacer()
                     Button("Add Rule…") { editing = RuleDraft() }
                 }
-                if client.config.rules.isEmpty {
+                if client.config.rules.isEmpty && ignored.isEmpty {
                     Spacer()
                     Text("No rules yet. Answer a prompt, or click Add Rule.").foregroundColor(.secondary)
                         .frame(maxWidth: .infinity)
@@ -90,6 +90,22 @@
                                 ForEach(group.rules) { r in
                                     RuleRow(rule: r, edit: { editing = RuleDraft(r) }) {
                                         client.send(.removeRule(r.id))
+                                    }
+                                }
+                            }
+                        }
+                        if !ignored.isEmpty {
+                            Section(header: Text("Not asking about")) {
+                                ForEach(ignored, id: \.key) { item in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(item.destination).font(.system(.body, design: .monospaced))
+                                                .lineLimit(1).truncationMode(.middle)
+                                            Text("\(item.app) · until \(Self.endText(item.until))")
+                                                .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Button("Ask Again") { client.send(.stopIgnoring(item.key)) }
                                     }
                                 }
                             }
@@ -111,6 +127,25 @@
             }
         }
 
+        /// Destinations a prompt was told to ignore for a while, soonest end first.
+        private var ignored: [(key: String, app: String, destination: String, until: Date)] {
+            let now = Date()
+            return client.config.ignored.filter { $0.value > now }.sorted { $0.value < $1.value }.map { key, until in
+                // The key is the app's identity, then "|" and the website or address.
+                let i = key.lastIndex(of: "|") ?? key.endIndex
+                let app = String(key[..<i])
+                let dest = i < key.endIndex ? String(key[key.index(after: i)...]) : key
+                return (key, appName(for: app, in: []), dest, until)
+            }
+        }
+
+        static func endText(_ date: Date) -> String {
+            let f = DateFormatter()
+            f.dateStyle = Calendar.current.isDateInToday(date) ? .none : .medium
+            f.timeStyle = .short
+            return f.string(from: date)
+        }
+
         /// Apps seen recently or named in rules, for the app picker.
         private var knownApps: [(identity: String, name: String)] {
             var seen = [String: String]()
@@ -122,7 +157,7 @@
             let usable = seen.filter { !$0.key.hasPrefix("exited:") && !$0.key.hasPrefix("pid:") }
             let names = Dictionary(grouping: usable.values, by: { $0 })
             return usable.map { id, name in
-                (identity: id, name: names[name]!.count > 1 ? "\(name) (\(id))" : name)
+                (identity: id, name: names[name]!.count > 1 ? "\(name) (\(AppInfo.cleanName(id, limit: 200)))" : name)
             }
             .sorted { $0.name.lowercased() < $1.name.lowercased() }
         }
@@ -147,7 +182,8 @@
                     .foregroundColor(rule.action == .allow ? .green : .red).frame(width: 50, alignment: .leading)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(f.title).font(.system(.body, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                    Text(f.detail + reach).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                    Text(f.detail + reach + (rule.expires.map { " · until \(RulesView.endText($0))" } ?? ""))
+                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
                 }
                 Spacer()
                 Button("Edit", action: edit)
@@ -245,7 +281,8 @@
             let t = try target.get()
             return try Rule(
                 id: original?.id ?? UUID(), action: action, target: t, appIdentity: app,
-                appName: app == nil ? nil : appName, appOnly: app != nil, created: original?.created ?? Date()
+                appName: app == nil ? nil : appName, appOnly: app != nil, created: original?.created ?? Date(),
+                expires: original?.expires
             ).validated()
         }
     }

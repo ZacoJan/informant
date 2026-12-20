@@ -2,7 +2,7 @@
 # Informant installer. No Apple Developer ID is required.
 #
 #   sudo ./install.sh                # from an extracted release folder
-#   sudo ./install.sh --archive informant-0.2.1-arm64.tar.gz [--sha256 <hex>]
+#   sudo ./install.sh --archive informant-0.2.2-arm64.tar.gz [--sha256 <hex>]
 #   make install                     # from a source checkout (builds first)
 #
 # What it does (and nothing else):
@@ -52,7 +52,7 @@ if [ -n "$ARCHIVE" ]; then
         echo "warning: no checksum given; pass --sha256 from the release page" >&2
     fi
     tar -C "$TMP" -xzf "$COPY"
-    SRC="$(find "$TMP" -maxdepth 1 -type d -name 'informant-*' | head -1)"
+    SRC="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d -name 'informant-*' | head -1)"
     [ -n "$SRC" ] || die "archive layout not recognised"
 else
     ditto "$SRC" "$TMP/source"
@@ -80,6 +80,13 @@ pkill -x Informant 2>/dev/null || true
 echo "Installing files..."
 rm -rf /Applications/Informant.app
 mv "$SRC/Informant.app" /Applications/Informant.app
+# Any admin's program can change /Applications: check that this is still the copy just
+# made before anything runs from it.
+APP_DIR=/Applications/Informant.app
+[ ! -L "$APP_DIR" ] && [ "$(stat -f %u "$APP_DIR")" = 0 ] && [ -x "$APP_DIR/Contents/MacOS/Informant" ] \
+    || die "/Applications/Informant.app was changed during the install. Run the installer again."
+[ "$(codesign -dvvv "$APP_DIR" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')" = "$CDHASH" ] \
+    || die "/Applications/Informant.app was changed during the install. Run the installer again."
 
 install -d -o root -g wheel -m 755 /Library/PrivilegedHelperTools
 for b in informantd informant-dns informant-feeds; do
@@ -91,15 +98,23 @@ install -d -o root -g wheel -m 755 "$SUPPORT"
 install -o root -g wheel -m 644 "$SRC/share/countries.bin" "$SUPPORT/countries.bin"
 rm -f "$SUPPORT/dbip-country-lite.mmdb" # used by older versions
 
-printf '{"cdhashes":["%s"]}\n' "$CDHASH" > "$SUPPORT/trusted-clients.json"
-chown root:wheel "$SUPPORT/trusted-clients.json"
-chmod 644 "$SUPPORT/trusted-clients.json"
+# Written in TMP and installed, so a link left at the target is replaced, not followed.
+printf '{"cdhashes":["%s"]}\n' "$CDHASH" > "$TMP/trusted-clients.json"
+install -o root -g wheel -m 644 "$TMP/trusted-clients.json" "$SUPPORT/trusted-clients.json"
 
 security authorizationdb write com.informant.daemon.modify < "$SRC/share/authorization-right.plist" >/dev/null
 
 install -o root -g wheel -m 644 "$SRC/share/com.informant.daemon.plist" /Library/LaunchDaemons/com.informant.daemon.plist
 install -o root -g wheel -m 644 "$SRC/share/com.informant.app.plist" /Library/LaunchAgents/com.informant.app.plist
 [ -f "$SRC/uninstall.sh" ] && install -o root -g wheel -m 755 "$SRC/uninstall.sh" "$SUPPORT/uninstall.sh"
+
+# The daemon's log, in a folder only root can write: admins can write /Library/Logs, so a
+# link put there could make launchd write as root somewhere else.
+LOGS=/Library/Logs/Informant
+rm -f /Library/Logs/informantd.log # used by older versions
+[ -L "$LOGS" ] && rm -f "$LOGS"
+install -d -o root -g wheel -m 755 "$LOGS"
+rm -f "$LOGS/informantd.log"
 
 echo "Starting daemon..."
 launchctl bootstrap system /Library/LaunchDaemons/com.informant.daemon.plist
@@ -114,7 +129,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
     sleep 0.5
 done
 [ -n "$STATUS" ] || die "the files are in place, but the daemon does not answer. Nothing is blocked.
-  Log:    /Library/Logs/informantd.log
+  Log:    /Library/Logs/Informant/informantd.log
   Remove: sudo \"$SUPPORT/uninstall.sh\""
 if [[ "$STATUS" == *'"pfError"'* ]]; then
     echo "warning: monitoring works, but blocking is unavailable. Informant's window says why." >&2

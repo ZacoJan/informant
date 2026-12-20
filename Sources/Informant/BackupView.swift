@@ -56,8 +56,7 @@
                 case .error(let e): problem = e
                 case .backup(var b):
                     if part.hasSettings {
-                        b.look = Backup.Look(
-                            theme: prefs.theme, mapColors: prefs.mapColors, liveTraffic: prefs.liveTraffic)
+                        b.look = Backup.Look(theme: prefs.theme, mapColors: prefs.mapColors)
                     }
                     save(b, part)
                 default: break
@@ -183,7 +182,6 @@
                 if let l = look {
                     prefs.theme = l.theme
                     prefs.mapColors = l.mapColors
-                    prefs.liveTraffic = l.liveTraffic
                 }
                 close()
             }

@@ -24,12 +24,12 @@ public struct Backup: Codable, Equatable, Sendable {
     public struct Look: Codable, Equatable, Sendable {
         public var theme: AppTheme
         public var mapColors: MapColors
-        public var liveTraffic: Bool
+        /// Live traffic is always on now. Kept so older versions can read the backup.
+        public var liveTraffic = true
 
-        public init(theme: AppTheme, mapColors: MapColors, liveTraffic: Bool) {
+        public init(theme: AppTheme, mapColors: MapColors) {
             self.theme = theme
             self.mapColors = mapColors
-            self.liveTraffic = liveTraffic
         }
     }
 

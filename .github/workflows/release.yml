@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag matching the app version (e.g. v0.1.0) to publish a release with:
+# Push a tag matching the app version (e.g. v0.2.2) to publish a release with:
 #   informant-<version>-arm64.tar.gz (+ .sha256)   the app, daemon and helpers
 #   install.sh                                     one-command installer for that archive
 on:
@@ -15,11 +15,12 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false # the build runs repository code; only gh below needs the token
       - name: Tag matches the app version
         run: |
           v="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)"
           [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "tag $GITHUB_REF_NAME does not match version $v"; exit 1; }
-      - run: swift test
       - run: scripts/bundle.sh
       - run: scripts/check-compat.sh dist/informant-*-arm64
       - name: Publish

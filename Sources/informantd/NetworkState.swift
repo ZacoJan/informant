@@ -10,11 +10,15 @@
         var vpnInterfaces: [String] = []
         var essentials: [CIDR] = []
         var dnsServers: Set<IPAddress> = []
+        /// This Mac's own addresses, apart from loopback.
+        var localAddresses: Set<IPAddress> = []
 
         /// Only servers this Mac uses may say where a name is: any program can ask a server
-        /// of its own. With a DNS server on this Mac, nobody knows which ones that asks.
+        /// of its own. With a DNS server on this Mac, nobody knows which ones that asks, but
+        /// never this Mac's own address: anyone can send it a forged query and answer.
         func trusts(dnsServer ip: IPAddress) -> Bool {
-            dnsServers.contains(ip) || dnsServers.contains(where: \.isLoopback)
+            dnsServers.contains(ip)
+                || (dnsServers.contains(where: \.isLoopback) && !localAddresses.contains(ip.unmapped))
         }
 
         static let vpnPrefixes = ["utun", "ipsec", "ppp", "tun", "tap", "wg"]
@@ -36,6 +40,7 @@
                     }
                     let name = String(cString: cur.pointee.ifa_name)
                     guard let ip = address(sa) else { continue }
+                    s.localAddresses.insert(ip.unmapped)
                     ifaces.insert(name)
                     if ip.family == .v6 && (ip.value.hi >> 54) == 0x3fa { continue }  // fe80::/10 already essential
                     routable.insert(name)

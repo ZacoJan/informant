@@ -18,21 +18,37 @@
             return SecRequirementCreateWithString(text as CFString, [], &r) == errSecSuccess ? r : nil
         }
 
-        /// `fallbackName` is used if the process exited before it could be checked.
-        func info(pid: Int32, fallbackName: String = "") -> AppInfo {
+        /// The process that made a socket: its unique id, and its program's UUID at the time.
+        /// Zero when NetworkStatistics does not say.
+        struct Creator: Equatable {
+            var upid: UInt64 = 0
+            var uuid: [UInt8] = []
+        }
+
+        /// `fallbackName` is used if the process exited before it could be checked. With
+        /// `creator`, the identity is only that of the program that made the socket: a socket
+        /// handed on before its process ran another program, or kept by a pid that is now
+        /// another process's, gets none that a rule can match.
+        func info(pid: Int32, fallbackName: String = "", creator: Creator = Creator()) -> AppInfo {
             let start = inf_proc_start_usec(pid)
+            var upid: UInt64 = 0
+            var uuid = [UInt8](repeating: 0, count: 16)
+            let alive = start != 0 && inf_proc_unique(pid, &upid, &uuid) != 0
+            let owner = SocketOwner.check(
+                creatorID: creator.upid, creatorProgram: creator.uuid, nowID: start == 0 ? nil : (alive ? upid : 0),
+                nowProgram: alive ? uuid : [])
+            if owner != .same {
+                let name = AppInfo.cleanName(fallbackName.isEmpty ? "pid \(pid)" : fallbackName)
+                let changed = owner == .changedProgram
+                return AppInfo(
+                    identity: (changed ? "changed:" : "exited:") + name,
+                    displayName: name + (changed ? " (changed program)" : " (exited)"), path: "", teamID: nil,
+                    signed: false, pid: pid)
+            }
             if let c = cache[pid] {
-                // The process is gone. Its last known identity is the best answer.
-                if start == 0 { return c.info }
                 // A process keeps its pid and start time when it runs another
                 // program in its place, so compare the program too.
                 if c.start == start, c.info.path == ProcIdentity.path(pid: pid) { return c.info }
-            }
-            if start == 0, !fallbackName.isEmpty {
-                let name = AppInfo.cleanName(fallbackName)
-                return AppInfo(
-                    identity: "exited:\(name)", displayName: name + " (exited)", path: "", teamID: nil,
-                    signed: false, pid: pid)
             }
             let info = resolve(pid: pid)
             if cache.count > 4096 { cache.removeAll(keepingCapacity: true) }
@@ -72,7 +88,15 @@
             // Anyone can write any team or identifier into a signature, so both
             // count only if Apple issued the certificate. Otherwise use the path.
             let identity: String
-            if valid, let id = signingID, let team = teamID, meets(appleIssued) {
+            // The team must also be the one in the certificate, not only written in the signature.
+            // App Store apps carry Apple's certificate, which Apple gives only the team's own apps.
+            if valid, let id = signingID, let team = teamID, meets(appleIssued),
+                team.count == 10, team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+                meets(
+                    ProcIdentity.requirement(
+                        "anchor apple generic and (certificate leaf[subject.OU] = \"\(team)\""
+                            + " or certificate leaf[field.1.2.840.113635.100.6.1.9] exists)"))
+            {
                 identity = "\(team):\(id)"
             } else if valid, let id = signingID, meets(appleAnchor) {
                 identity = "apple:\(id)"

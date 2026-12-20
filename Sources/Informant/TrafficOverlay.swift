@@ -18,14 +18,6 @@
         /// For the menu-bar map, which exists only while it is open and whose
         /// window may never report that it is visible.
         var alwaysVisible = false
-        var enabled = true {
-            didSet {
-                guard enabled != oldValue else { return }
-                lanes = LiveLanes()
-                needsDisplay = true
-                updatePolling()
-            }
-        }
 
         private var lanes = LiveLanes()
         private var pollTimer: Timer?
@@ -53,7 +45,7 @@
         }
 
         private func updatePolling() {
-            let wanted = enabled && window != nil && previewLanes == nil
+            let wanted = window != nil && previewLanes == nil
             if !wanted {
                 pollTimer?.invalidate()
                 pollTimer = nil
@@ -81,7 +73,8 @@
         private func poll() {
             guard onScreen, home != nil else { return }
             fetch? { [weak self] totals in
-                guard let self = self, self.enabled, self.pollTimer != nil else { return }
+                guard let self = self, self.pollTimer != nil else { return }
+                self.lanes.hold = self.colors.traffic.stay
                 self.lanes.update(totals, now: self.now) { self.locate?($0, $1) }
                 self.startFrames()
             }
@@ -107,7 +100,7 @@
         }
 
         override func draw(_ dirtyRect: NSRect) {
-            guard enabled, let ctx = NSGraphicsContext.current?.cgContext, let host = host, let home = home
+            guard let ctx = NSGraphicsContext.current?.cgContext, let host = host, let home = home
             else { return }
             let r = host.mapRect()
             let w = Double(r.width), h = Double(r.height)
@@ -126,9 +119,9 @@
                 let arrow = TrafficArrow(
                     from: inbound ? there : here, to: inbound ? here : there, mapWidth: w, mapHeight: h,
                     unit: min(w, Double(bounds.width)))
-                let color =
-                    (lane.key.blocked
-                    ? MapColors.blocked : colors.color(lane.key.direction, country: lane.key.place.country)).nsColor
+                let color = colors.color(
+                    lane.key.decision, lane.key.direction, country: lane.key.place.country
+                ).nsColor
                 for shift in arrow.shifts {
                     ctx.saveGState()
                     ctx.translateBy(x: CGFloat(shift), y: 0)
@@ -136,26 +129,35 @@
                     ctx.restoreGState()
                 }
             }
-            // This Mac.
-            let dot = CGRect(x: here.x - 4, y: here.y - 4, width: 8, height: 8)
-            ctx.setFillColor(NSColor.labelColor.cgColor)
-            ctx.setStrokeColor(WorldMapNSView.ocean.cgColor)
-            ctx.setLineWidth(2)
-            ctx.addEllipse(in: dot)
-            ctx.drawPath(using: .fillStroke)
+            // This Mac. A triangle by default, so it stands out from the dots.
+            let you = colors.you
+            let outline = you.path(at: CGPoint(x: here.x, y: here.y), radius: CGFloat(7 * you.size.scale))
+            ctx.setFillColor((you.color?.nsColor ?? NSColor.labelColor).cgColor)
+            ctx.addPath(outline)
+            ctx.fillPath()
+            if you.border != .none {
+                ctx.setStrokeColor((you.borderColor?.nsColor ?? host.sea).cgColor)
+                ctx.setLineWidth(CGFloat(you.border.width))
+                ctx.setLineJoin(.round)
+                ctx.addPath(outline)
+                ctx.strokePath()
+            }
             ctx.restoreGState()
         }
 
         private func draw(_ lane: LiveLanes.Lane, _ arrow: TrafficArrow, _ color: NSColor, in ctx: CGContext) {
-            let end = lane.key.blocked ? TrafficArrow.blockedEnd : 1
+            let blocked = lane.key.decision == .blocked
+            let end = blocked ? TrafficArrow.blockedEnd : 1
             func fill(_ points: [TrafficArrow.Point], _ alpha: Double) {
                 ctx.addLines(between: points.map { CGPoint(x: $0.x, y: $0.y) })
                 ctx.closePath()
                 ctx.setFillColor(color.withAlphaComponent(CGFloat(alpha * lane.opacity)).cgColor)
                 ctx.fillPath()
             }
-            fill(arrow.ribbon(from: 0, to: end, startWidth: lane.width * 0.25, endWidth: lane.width), 0.35)
-            if lane.key.blocked {
+            let style = colors.traffic, width = lane.width * style.trail.scale
+            fill(arrow.ribbon(from: 0, to: end, startWidth: width * 0.25, endWidth: width), 0.35)
+            // A blocked line ends in a cross, where it was stopped.
+            if blocked {
                 let p = arrow.point(at: end), s = 4.5
                 ctx.setStrokeColor(color.withAlphaComponent(CGFloat(lane.opacity)).cgColor)
                 ctx.setLineWidth(2.5)
@@ -163,20 +165,25 @@
                     CGPoint(x: p.x - s, y: p.y - s), CGPoint(x: p.x + s, y: p.y + s),
                     CGPoint(x: p.x - s, y: p.y + s), CGPoint(x: p.x + s, y: p.y - s),
                 ])
-            } else {
-                fill(arrow.head(size: 6 + lane.width), 0.9)
             }
             guard let progress = lane.progress, !reduceMotion else { return }
             // The shot: a tail that widens into a bubble.
             let t = progress * end
-            fill(arrow.ribbon(from: max(0, t - 0.3), to: t, startWidth: 0.3, endWidth: lane.width + 1), 0.9)
-            let p = arrow.point(at: t), radius = lane.width / 2 + 2.5
-            let bubble = CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2)
+            fill(arrow.ribbon(from: max(0, t - 0.3), to: t, startWidth: 0.3, endWidth: width + 1), 0.9)
+            let p = arrow.point(at: t), radius = (lane.width / 4 + 1.5) * TrafficStyle.scale(style.size)
+            if let shape = style.shape.marker {
+                ctx.addPath(MarkerStyle(shape: shape).path(at: CGPoint(x: p.x, y: p.y), radius: CGFloat(radius)))
+            } else {
+                // The tip leads, at the front of the tail.
+                ctx.addLines(between: arrow.head(at: t, size: radius * 2.4).map { CGPoint(x: $0.x, y: $0.y) })
+                ctx.closePath()
+            }
             ctx.setFillColor(color.withAlphaComponent(CGFloat(lane.opacity)).cgColor)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(CGFloat(0.9 * lane.opacity)).cgColor)
-            ctx.setLineWidth(1.2)
-            ctx.addEllipse(in: bubble)
-            ctx.drawPath(using: .fillStroke)
+            let ring = style.borderColor?.nsColor ?? .white
+            ctx.setStrokeColor(ring.withAlphaComponent(CGFloat(0.9 * lane.opacity)).cgColor)
+            ctx.setLineWidth(CGFloat(style.border.width))
+            ctx.setLineJoin(.round)
+            ctx.drawPath(using: style.border == .none ? .fill : .fillStroke)
         }
     }
 #endif

@@ -15,6 +15,8 @@
         var bytesOut: UInt64
         var interface: String?
         var processName: String
+        /// The process that made the socket, as NetworkStatistics saw it then.
+        var creator: ProcIdentity.Creator
 
         init?(_ s: inf_socket_t) {
             var raw = s
@@ -31,6 +33,7 @@
             let ifname = withUnsafeBytes(of: &raw.ifname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
             interface = ifname.isEmpty ? nil : ifname
             processName = withUnsafeBytes(of: &raw.procname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            creator = ProcIdentity.Creator(upid: s.upid, uuid: withUnsafeBytes(of: &raw.uuid) { Array($0) })
             switch s.tcp_state {
             case -1: state = .established  // connected UDP
             case 2, 3: state = .connecting
@@ -68,7 +71,7 @@
         }
 
         func start() {
-            // CI sets this to test the fallback.
+            // Set in the daemon's launchd plist to use the fallback monitor.
             let forceLibproc = ProcessInfo.processInfo.environment["INFORMANT_MONITOR"] == "libproc"
             if !forceLibproc, startNStat() {
                 backend = "NetworkStatistics"

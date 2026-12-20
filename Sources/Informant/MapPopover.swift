@@ -35,16 +35,17 @@
                     }
                     WorldMapRepresentable(
                         map: geo.map, counts: counts,
-                        blocked: Set(client.config.settings.blockedCountries),
-                        selected: nil, colors: prefs.mapColors, live: prefs.liveTraffic,
+                        blocked: Set(client.config.settings.blockedCountries), fill: CountryFill(client.config),
+                        selected: nil, colors: prefs.mapColors,
                         home: prefs.home(geo), client: client, geo: geo, alwaysVisible: true
                     ) { _ in openMap() }
                     .cornerRadius(6)
-                    Legend(colors: prefs.mapColors, live: prefs.liveTraffic, minimum: 112).font(.callout)
+                    Legend(colors: prefs.mapColors, minimum: 130).font(.callout)
                     HStack {
                         Button(action: showOptions) { label("Options", "chevron.right") }
                         Spacer()
-                        Text("Last hour. Click the map to open it in full.").font(.caption).foregroundColor(.secondary)
+                        Text("Last hour. Click the map to open it in full.")
+                            .font(.caption).foregroundColor(.secondary)
                         Spacer()
                         Button(action: { prefs.popoverConnections.toggle() }) {
                             label("Connections", prefs.popoverConnections ? "chevron.left" : "chevron.right")
@@ -77,7 +78,9 @@
             var parts = [String]()
             if let err = client.status?.pfError { parts.append("⚠︎ " + err) }
             if c.panic {
-                parts.append("Panic mode: filtering is off")
+                parts.append("Promiscuous mode: filtering is off")
+            } else if c.paranoid {
+                parts.append("Paranoid mode: everything is blocked")
             } else {
                 parts.append(c.settings.mode == .ask ? "Asking" : "Monitoring only")
             }
